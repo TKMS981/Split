@@ -1,0 +1,35 @@
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.Python
+
+# 仮想環境 (環境ごとに作り直すもの)
+.venv/
+venv/
+env/
+
+# PyInstaller のビルド成果物 (.app / .dmg は容量が大きいため配布は Releases で)
+build/dist/
+build/work/
+dist/
+*.spec.bak
+
+# テストの一時ファイル
+tools/.perf_test_config/
+tools/.perf_media/
+*.log
+
+# macOS
+.DS_Store
+.AppleDouble
+.LSOverride
+
+# Windows
+Thumbs.db
+Desktop.ini
+
+# エディタ
+.vscode/
+.idea/
+*.swp
