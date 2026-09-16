@@ -8,7 +8,7 @@ import sys
 import time
 import tkinter as tk
 from tkinter import filedialog, messagebox, simpledialog, ttk
-from typing import List, Optional, Tuple
+from typing import List, Optional, Sequence, Tuple
 
 import customtkinter as ctk
 from PIL import ImageTk
@@ -22,23 +22,30 @@ except Exception:  # pragma: no cover - 環境依存
     TkinterDnD = None
     DND_AVAILABLE = False
 
+from .. import playlist as playlist_mod
+from .. import project as project_mod
 from ..analysis import MediaAnalyzer, nearest_keyframe
-from ..clips import Clip, ClipList
+from ..clips import SORT_MODES, SORT_TIME, Clip, ClipList, render_name, template_error
 from ..config import (APP_NAME, APP_VERSION, AUDIO_BOTH, AUDIO_MODES, COLORS,
-                      GIF_MAX_SECONDS, KEYFRAME_SNAP_TOLERANCE,
-                      MIN_CLIP_DURATION, ON_CLIP_TEXT, ON_IN_TEXT, ON_OUT_TEXT,
-                      OPEN_FILETYPES, OUTPUT_CONTAINERS, PRESET_GIF,
-                      PRESET_ORIGINAL, SAME_AS_SOURCE, SUPPORTED_EXTENSIONS,
-                      THEME_SYSTEM, THEMES, VIDEO_PRESETS, load_settings,
-                      save_settings)
-from ..exporter import Exporter, plan_exports
-from ..ffmpeg_tools import (ExportSettings, FFmpegNotFound, find_ffmpeg,
-                            popen_hidden, require_ffmpeg)
+                      DEFAULT_NAME_TEMPLATE, GIF_MAX_SECONDS,
+                      KEYFRAME_SNAP_TOLERANCE, MERGE_SUFFIX, MIN_CLIP_DURATION,
+                      NAME_TEMPLATE_VARIABLES, ON_CLIP_TEXT, ON_IN_TEXT,
+                      ON_OUT_TEXT, OPEN_FILETYPES, OUTPUT_CONTAINERS,
+                      POSTROLL_SECONDS, PRESET_GIF, PRESET_ORIGINAL,
+                      PREROLL_SECONDS, REVIEW_TAIL_SECONDS, SAME_AS_SOURCE,
+                      SUPPORTED_EXTENSIONS, THEME_SYSTEM, THEMES,
+                      VIDEO_PRESETS, load_settings, save_settings)
+from ..exporter import Exporter, plan_exports, plan_merge
+from ..ffmpeg_tools import (CropRect, ExportSettings, FFmpegNotFound,
+                            find_ffmpeg, popen_hidden, require_ffmpeg)
 from ..player import PlaybackEngine
 from ..timecode import format_duration, format_timecode, parse_timecode
 from ..video_source import VideoOpenError
-from .theme import (UI_FAMILY, color, current_mode, font, setup_appearance,
-                    setup_ttk_styles)
+from ..waveform import WaveformAnalyzer
+from .dialogs import ExportResultDialog, PlaylistDialog
+from .theme import (PAD_ITEM, PAD_SECTION, RADIUS_PILL, UI_FAMILY,
+                    apply_window_icon, color, current_mode, font,
+                    setup_appearance, setup_ttk_styles)
 from .timeline import Timeline
 
 MODE_SINGLE = "単一"
@@ -82,16 +89,33 @@ class SplitApp(_RootWindow):
         self.engine = PlaybackEngine()
         self.clips = ClipList()
         self.analyzer = MediaAnalyzer()
+        self.waveform = WaveformAnalyzer()
         self.exporter: Optional[Exporter] = None
+        self._merged_export = False     # 直前の書き出しが結合だったか
         self.keyframes: List[float] = []
         self._thumbnail_count = 0
+        self._wave_ready = False
         self._applied_mode = ""
         self._tick = 0
 
+        # source_path は ffmpeg へ渡す入力 (連結時はプレイリストのリストファイル)。
+        # source_paths は実体のファイル一覧で、書き出しと保存はこちらを使う。
         self.source_path: Optional[str] = None
+        self.source_paths: List[str] = []
+        self.playlist: Optional[playlist_mod.Playlist] = None
+        self.project_path: Optional[str] = None
         self.info = None
         self.in_point: Optional[float] = None
         self.out_point: Optional[float] = None
+
+        # ループ再生と確認再生 (プレロール / ポストロール)
+        self._review_until: Optional[float] = None
+        self._summary_text = ""
+
+        # クロップ範囲は解像度に依存しない 0.0-1.0 の割合 (x, y, w, h) で持つ。
+        # プロキシデコードで表示サイズが変わっても指定がずれない。
+        self.crop_rect: Optional[Tuple[float, float, float, float]] = None
+        self._crop_drag: Optional[Tuple[int, int]] = None
 
         self._photo = None
         self._photo_size = None
@@ -108,6 +132,7 @@ class SplitApp(_RootWindow):
         self._closing = False
 
         self.title(APP_NAME)
+        self._apply_window_icon()
         self.geometry(self.settings.get("geometry") or self._default_geometry())
         self.minsize(1000, 700)
         self.configure(fg_color=COLORS["bg"])
@@ -137,6 +162,17 @@ class SplitApp(_RootWindow):
         self.analysis_var = tk.StringVar(value="")
         self.fps_var = tk.StringVar(value="")
         self.show_fps_var = tk.BooleanVar(value=self.settings.get("show_fps", False))
+        self.show_wave_var = tk.BooleanVar(
+            value=self.settings.get("show_waveform", True))
+        self.crop_var = tk.BooleanVar(value=False)      # クロップ編集モード
+        self.crop_info_var = tk.StringVar(value="全体")
+        self.name_template_var = tk.StringVar(
+            value=self.settings.get("name_template", DEFAULT_NAME_TEMPLATE))
+        self.merge_var = tk.BooleanVar(value=self.settings.get("merge_clips", False))
+        self.loop_var = tk.BooleanVar(value=self.settings.get("loop", False))
+        self.clip_sort_var = tk.StringVar(
+            value=self.settings.get("clip_sort", SORT_TIME))
+        self.source_var = tk.StringVar(value="")
 
         setup_ttk_styles(self)
         self._build_menu()
@@ -149,6 +185,7 @@ class SplitApp(_RootWindow):
         self.engine.set_volume(float(self.volume_var.get()))
 
         self.protocol("WM_DELETE_WINDOW", self._on_close)
+        self.timeline.set_waveform_visible(bool(self.show_wave_var.get()))
         self._applied_mode = current_mode()
         self._on_export_option_change()
         self.status_var.set("動画を開いてください。")
@@ -156,6 +193,15 @@ class SplitApp(_RootWindow):
         self._check_ffmpeg()
         self._frame_job = self.after(self.FRAME_POLL_MS, self._frame_loop)
         self._state_job = self.after(self.STATE_POLL_MS, self._state_loop)
+
+    def _apply_window_icon(self) -> None:
+        """ウィンドウとタスクバーのアイコンを設定する。
+
+        CustomTkinter がウィンドウを組み直す際に設定が飛ぶことがあるので、
+        少し遅らせてもう一度適用する。
+        """
+        apply_window_icon(self)
+        self.after(300, lambda: apply_window_icon(self))
 
     def _default_geometry(self) -> str:
         """画面に収まる初期ウィンドウサイズを決める。"""
@@ -172,6 +218,16 @@ class SplitApp(_RootWindow):
         file_menu = tk.Menu(menubar, tearoff=0)
         file_menu.add_command(label="動画を開く…", accelerator="Ctrl+O",
                               command=self.open_video)
+        file_menu.add_command(label="フォルダを開く…（連続タイムライン）",
+                              accelerator="Ctrl+Shift+O", command=self.open_folder)
+        file_menu.add_separator()
+        file_menu.add_command(label="プロジェクトを開く…", command=self.open_project)
+        file_menu.add_command(label="プロジェクトを保存", accelerator="Ctrl+S",
+                              command=self.save_project)
+        file_menu.add_command(label="名前を付けて保存…",
+                              accelerator="Ctrl+Shift+S",
+                              command=lambda: self.save_project(as_new=True))
+        file_menu.add_separator()
         file_menu.add_command(label="保存先を選択…", command=self.choose_output_dir)
         file_menu.add_separator()
         file_menu.add_command(label="書き出し", accelerator="Ctrl+E",
@@ -189,6 +245,10 @@ class SplitApp(_RootWindow):
         view_menu.add_separator()
         view_menu.add_checkbutton(label="キーフレームに吸着", variable=self.snap_var,
                                   command=self._on_snap_toggle)
+        view_menu.add_checkbutton(label="音声波形を表示", variable=self.show_wave_var,
+                                  command=self._on_waveform_toggle)
+        view_menu.add_checkbutton(label="In-Out をループ再生", variable=self.loop_var,
+                                  command=self._on_loop_toggle)
         view_menu.add_checkbutton(label="FPS を表示", variable=self.show_fps_var,
                                   command=self._on_fps_toggle)
         menubar.add_cascade(label="表示", menu=view_menu)
@@ -219,36 +279,42 @@ class SplitApp(_RootWindow):
 
     # ------------------------------------------------------------------
     def _build_header(self, row: int) -> None:
-        bar = ctk.CTkFrame(self, fg_color=COLORS["panel"], corner_radius=0, height=58)
+        bar = ctk.CTkFrame(self, fg_color=COLORS["panel"], corner_radius=0, height=60)
         bar.grid(row=row, column=0, sticky="ew")
         bar.grid_columnconfigure(2, weight=1)
         bar.grid_propagate(False)
 
-        ctk.CTkLabel(bar, text=APP_NAME, font=font(22, "bold"),
+        ctk.CTkLabel(bar, text=APP_NAME, font=font(23, "bold"),
                      text_color=COLORS["accent"]).grid(
-            row=0, column=0, padx=(18, 6), pady=14, sticky="w")
+            row=0, column=0, padx=(PAD_SECTION, 7), pady=14, sticky="w")
         ctk.CTkLabel(bar, text="v" + APP_VERSION, font=font(10),
                      text_color=COLORS["text_dim"]).grid(
-            row=0, column=1, padx=(0, 16), pady=(20, 10), sticky="sw")
+            row=0, column=1, padx=(0, 18), pady=(20, 10), sticky="sw")
 
         self.file_label = ctk.CTkLabel(
             bar, text="動画が選択されていません", font=font(12),
             text_color=COLORS["text_dim"], anchor="w")
-        self.file_label.grid(row=0, column=2, sticky="ew", padx=6)
+        self.file_label.grid(row=0, column=2, sticky="ew", padx=PAD_ITEM)
 
-        ctk.CTkLabel(bar, text="テーマ", font=font(11),
+        ctk.CTkLabel(bar, text="テーマ", font=font(11, "bold"),
                      text_color=COLORS["text_dim"]).grid(
-            row=0, column=3, padx=(0, 6), sticky="e")
+            row=0, column=3, padx=(0, 8), sticky="e")
+        # ヘッダは panel (ライトでは白) の上なので、メニューの面は panel_alt。
+        # field (白) にすると白地に白で輪郭が消えてしまう。
         ctk.CTkOptionMenu(
-            bar, variable=self.theme_var, values=list(THEMES), width=96, height=30,
+            bar, variable=self.theme_var, values=list(THEMES), width=100, height=32,
             font=font(12), command=self._on_theme_change,
             fg_color=COLORS["panel_alt"], button_color=COLORS["border"],
             button_hover_color=COLORS["accent"]).grid(row=0, column=4, padx=(0, 14))
 
-        ctk.CTkButton(bar, text="動画を開く", width=124, height=34,
+        ctk.CTkButton(bar, text="フォルダ", width=92, height=36,
+                      font=font(13), command=self.open_folder,
+                      fg_color=COLORS["panel_alt"], hover_color=COLORS["hover"],
+                      text_color=COLORS["text"]).grid(row=0, column=5, padx=(0, 8))
+        ctk.CTkButton(bar, text="動画を開く", width=128, height=36,
                       font=font(13, "bold"), command=self.open_video,
                       fg_color=COLORS["accent"], hover_color=COLORS["accent_hover"]
-                      ).grid(row=0, column=5, padx=(0, 18), pady=12)
+                      ).grid(row=0, column=6, padx=(0, PAD_SECTION), pady=12)
 
     def _build_preview(self, row: int) -> None:
         wrap = ctk.CTkFrame(self, fg_color=COLORS["bg"], corner_radius=0)
@@ -256,10 +322,19 @@ class SplitApp(_RootWindow):
         wrap.grid_columnconfigure(0, weight=1)
         wrap.grid_rowconfigure(0, weight=1)
 
-        self.canvas = tk.Canvas(wrap, bg=color("preview_bg"), highlightthickness=0, bd=0)
-        self.canvas.grid(row=0, column=0, sticky="nsew", padx=14, pady=(10, 4))
+        # プレビューは 1px のスモーキーな輪郭で囲って面を締める
+        # (tk.Canvas は角丸にできないため、枠線で「板」らしさを出す)。
+        self.canvas = tk.Canvas(wrap, bg=color("preview_bg"), bd=0,
+                                highlightthickness=1,
+                                highlightbackground=color("border"),
+                                highlightcolor=color("border"))
+        self.canvas.grid(row=0, column=0, sticky="nsew",
+                         padx=PAD_SECTION, pady=(PAD_ITEM * 2, PAD_ITEM))
         self.canvas.bind("<Configure>", self._on_canvas_resize)
-        self.canvas.bind("<Button-1>", lambda _e: self.toggle_play())
+        # クロップ編集中はドラッグで矩形選択、それ以外は従来どおり再生トグル
+        self.canvas.bind("<Button-1>", self._on_canvas_press)
+        self.canvas.bind("<B1-Motion>", self._on_canvas_drag)
+        self.canvas.bind("<ButtonRelease-1>", self._on_canvas_release)
 
     def _build_transport(self, row: int) -> None:
         frame = ctk.CTkFrame(self, fg_color=COLORS["panel"], corner_radius=0)
@@ -269,32 +344,32 @@ class SplitApp(_RootWindow):
         self.timeline = Timeline(
             frame, on_seek=self._on_timeline_seek, on_scrub=self._on_scrub,
             on_clip_select=self._select_clip_index)
-        self.timeline.grid(row=0, column=0, sticky="ew", padx=14, pady=(6, 0))
+        self.timeline.grid(row=0, column=0, sticky="ew", padx=PAD_SECTION, pady=(8, 0))
 
         controls = ctk.CTkFrame(frame, fg_color="transparent")
-        controls.grid(row=1, column=0, sticky="ew", padx=14, pady=(2, 8))
+        controls.grid(row=1, column=0, sticky="ew", padx=PAD_SECTION, pady=(2, 10))
         controls.grid_columnconfigure(0, weight=1, uniform="tp")
         controls.grid_columnconfigure(2, weight=1, uniform="tp")
 
-        # 左: タイムコード
+        # 左: タイムコード (画面で一番大きい数字。等幅で桁を揃える)
         tc = ctk.CTkFrame(controls, fg_color="transparent")
         tc.grid(row=0, column=0, sticky="w")
-        ctk.CTkLabel(tc, textvariable=self.position_var, font=font(20, "bold", mono=True),
+        ctk.CTkLabel(tc, textvariable=self.position_var, font=font(22, "bold", mono=True),
                      text_color=COLORS["text"]).pack(side="left")
         ctk.CTkLabel(tc, textvariable=self.duration_var, font=font(12, mono=True),
-                     text_color=COLORS["text_dim"]).pack(side="left", padx=(8, 0), pady=(6, 0))
+                     text_color=COLORS["text_dim"]).pack(side="left", padx=(9, 0), pady=(7, 0))
 
         # 中央: 再生コントロール
         center = ctk.CTkFrame(controls, fg_color="transparent")
         center.grid(row=0, column=1)
         self._nav_buttons: List[ctk.CTkButton] = []
 
-        def nav(text, command, width=42, tooltip=""):
+        def nav(text, command, width=44, tooltip=""):
             btn = ctk.CTkButton(
-                center, text=text, width=width, height=32, font=font(13),
-                fg_color=COLORS["panel_alt"], hover_color=COLORS["border"],
+                center, text=text, width=width, height=34, font=font(13),
+                fg_color=COLORS["panel_alt"], hover_color=COLORS["hover"],
                 text_color=COLORS["text"], command=command)
-            btn.pack(side="left", padx=3)
+            btn.pack(side="left", padx=4)
             self._nav_buttons.append(btn)
             return btn
 
@@ -302,10 +377,10 @@ class SplitApp(_RootWindow):
         nav("-5s", lambda: self.engine.skip(-5))
         nav("◀|", lambda: self.engine.step(-1))
         self.play_button = ctk.CTkButton(
-            center, text="▶  再生", width=110, height=34, font=font(14, "bold"),
+            center, text="▶  再生", width=118, height=36, font=font(14, "bold"),
             fg_color=COLORS["accent"], hover_color=COLORS["accent_hover"],
             command=self.toggle_play)
-        self.play_button.pack(side="left", padx=8)
+        self.play_button.pack(side="left", padx=9)
         self._nav_buttons.append(self.play_button)
         nav("|▶", lambda: self.engine.step(1))
         nav("+5s", lambda: self.engine.skip(5))
@@ -315,18 +390,25 @@ class SplitApp(_RootWindow):
         audio_box = ctk.CTkFrame(controls, fg_color="transparent")
         audio_box.grid(row=0, column=2, sticky="e")
 
+        self.wave_switch = ctk.CTkSwitch(
+            audio_box, text="波形", variable=self.show_wave_var,
+            font=font(11), command=self._on_waveform_toggle,
+            switch_width=32, switch_height=15, width=66,
+            progress_color=COLORS["accent"], text_color=COLORS["text_dim"])
+        self.wave_switch.pack(side="left", padx=(0, 14))
+
         self.mute_button = ctk.CTkButton(
-            audio_box, text="🔊", width=40, height=32, font=font(14),
-            fg_color=COLORS["panel_alt"], hover_color=COLORS["border"],
+            audio_box, text="🔊", width=42, height=34, font=font(14),
+            fg_color=COLORS["panel_alt"], hover_color=COLORS["hover"],
             text_color=COLORS["text"], command=self.toggle_mute)
         self.mute_button.pack(side="left")
 
         self.volume_slider = ctk.CTkSlider(
-            audio_box, from_=0.0, to=1.0, number_of_steps=20, width=96, height=16,
+            audio_box, from_=0.0, to=1.0, number_of_steps=20, width=104, height=16,
             variable=self.volume_var, command=self._on_volume_change,
             fg_color=COLORS["track"], progress_color=COLORS["accent"],
             button_color=COLORS["accent"], button_hover_color=COLORS["accent_hover"])
-        self.volume_slider.pack(side="left", padx=(8, 0))
+        self.volume_slider.pack(side="left", padx=(10, 0))
 
     def _build_marks(self, row: int) -> None:
         frame = ctk.CTkFrame(self, fg_color=COLORS["panel_alt"], corner_radius=0)
@@ -334,84 +416,139 @@ class SplitApp(_RootWindow):
         frame.grid_columnconfigure(6, weight=1)
 
         # モード切り替え
-        ctk.CTkLabel(frame, text="モード", font=font(11),
+        ctk.CTkLabel(frame, text="モード", font=font(11, "bold"),
                      text_color=COLORS["text_dim"]).grid(
-            row=0, column=0, padx=(18, 8), pady=(8, 0), sticky="w")
+            row=0, column=0, padx=(PAD_SECTION, 8), pady=(10, 0), sticky="w")
         self.mode_button = ctk.CTkSegmentedButton(
             frame, values=[MODE_SINGLE, MODE_BATCH], variable=self.mode_var, width=124,
             font=font(12, "bold"), command=self._on_mode_change,
             selected_color=COLORS["accent"], selected_hover_color=COLORS["accent_hover"])
-        self.mode_button.grid(row=1, column=0, padx=(18, 12), pady=(2, 10), sticky="w")
+        self.mode_button.grid(row=1, column=0, padx=(PAD_SECTION, 14), pady=(3, 12),
+                              sticky="w")
 
         # In 点
-        ctk.CTkLabel(frame, text="In 点", font=font(11), text_color=COLORS["in"]).grid(
-            row=0, column=1, padx=(0, 6), pady=(8, 0), sticky="w")
+        ctk.CTkLabel(frame, text="In 点", font=font(11, "bold"),
+                     text_color=COLORS["in"]).grid(
+            row=0, column=1, padx=(0, PAD_ITEM), pady=(10, 0), sticky="w")
         in_row = ctk.CTkFrame(frame, fg_color="transparent")
-        in_row.grid(row=1, column=1, padx=(0, 10), pady=(2, 10), sticky="w")
-        self.in_entry = ctk.CTkEntry(in_row, textvariable=self.in_var, width=96,
-                                     height=32, font=font(13, mono=True), justify="center")
+        in_row.grid(row=1, column=1, padx=(0, 12), pady=(3, 12), sticky="w")
+        self.in_entry = ctk.CTkEntry(in_row, textvariable=self.in_var, width=100,
+                                     height=34, font=font(13, mono=True), justify="center")
         self.in_entry.pack(side="left")
         self.in_entry.bind("<Return>", lambda _e: self._apply_in_entry())
         self.in_entry.bind("<FocusOut>", lambda _e: self._apply_in_entry())
         self.set_in_button = ctk.CTkButton(
-            in_row, text="セット", width=50, height=32, font=font(12),
-            fg_color=COLORS["in"], hover_color="#35b47b", text_color=ON_IN_TEXT,
+            in_row, text="セット", width=52, height=34, font=font(12, "bold"),
+            fg_color=COLORS["in"], hover_color=COLORS["in_hover"], text_color=ON_IN_TEXT,
             command=self.set_in_point)
-        self.set_in_button.pack(side="left", padx=4)
-        ctk.CTkButton(in_row, text="⇥", width=28, height=32, font=font(12),
-                      fg_color=COLORS["panel"], hover_color=COLORS["border"],
+        self.set_in_button.pack(side="left", padx=5)
+        ctk.CTkButton(in_row, text="⇥", width=30, height=34, font=font(12),
+                      fg_color=COLORS["panel"], hover_color=COLORS["hover"],
+                      text_color=COLORS["text"],
                       command=lambda: self._goto(self.in_point)).pack(side="left")
 
         # Out 点
-        ctk.CTkLabel(frame, text="Out 点", font=font(11), text_color=COLORS["out"]).grid(
-            row=0, column=2, padx=(0, 6), pady=(8, 0), sticky="w")
+        ctk.CTkLabel(frame, text="Out 点", font=font(11, "bold"),
+                     text_color=COLORS["out"]).grid(
+            row=0, column=2, padx=(0, PAD_ITEM), pady=(10, 0), sticky="w")
         out_row = ctk.CTkFrame(frame, fg_color="transparent")
-        out_row.grid(row=1, column=2, padx=(0, 10), pady=(2, 10), sticky="w")
-        self.out_entry = ctk.CTkEntry(out_row, textvariable=self.out_var, width=96,
-                                      height=32, font=font(13, mono=True), justify="center")
+        out_row.grid(row=1, column=2, padx=(0, 12), pady=(3, 12), sticky="w")
+        self.out_entry = ctk.CTkEntry(out_row, textvariable=self.out_var, width=100,
+                                      height=34, font=font(13, mono=True), justify="center")
         self.out_entry.pack(side="left")
         self.out_entry.bind("<Return>", lambda _e: self._apply_out_entry())
         self.out_entry.bind("<FocusOut>", lambda _e: self._apply_out_entry())
         self.set_out_button = ctk.CTkButton(
-            out_row, text="セット", width=50, height=32, font=font(12),
-            fg_color=COLORS["out"], hover_color="#e05a5a", text_color=ON_OUT_TEXT,
-            command=self.set_out_point)
-        self.set_out_button.pack(side="left", padx=4)
-        ctk.CTkButton(out_row, text="⇥", width=28, height=32, font=font(12),
-                      fg_color=COLORS["panel"], hover_color=COLORS["border"],
+            out_row, text="セット", width=52, height=34, font=font(12, "bold"),
+            fg_color=COLORS["out"], hover_color=COLORS["out_hover"],
+            text_color=ON_OUT_TEXT, command=self.set_out_point)
+        self.set_out_button.pack(side="left", padx=5)
+        ctk.CTkButton(out_row, text="⇥", width=30, height=34, font=font(12),
+                      fg_color=COLORS["panel"], hover_color=COLORS["hover"],
+                      text_color=COLORS["text"],
                       command=lambda: self._goto(self.out_point)).pack(side="left")
 
         # 長さ
-        ctk.CTkLabel(frame, text="長さ", font=font(11),
+        ctk.CTkLabel(frame, text="長さ", font=font(11, "bold"),
                      text_color=COLORS["text_dim"]).grid(
-            row=0, column=3, padx=(0, 6), pady=(8, 0), sticky="w")
+            row=0, column=3, padx=(0, PAD_ITEM), pady=(10, 0), sticky="w")
         self.length_label = ctk.CTkLabel(
-            frame, textvariable=self.length_var, font=font(15, "bold", mono=True),
+            frame, textvariable=self.length_var, font=font(16, "bold", mono=True),
             text_color=COLORS["text"])
-        self.length_label.grid(row=1, column=3, padx=(0, 12), pady=(2, 10), sticky="w")
+        self.length_label.grid(row=1, column=3, padx=(0, 14), pady=(3, 12), sticky="w")
 
         # キーフレームスナップ
-        ctk.CTkLabel(frame, text="精度", font=font(11),
+        ctk.CTkLabel(frame, text="精度", font=font(11, "bold"),
                      text_color=COLORS["text_dim"]).grid(
-            row=0, column=4, padx=(0, 6), pady=(8, 0), sticky="w")
+            row=0, column=4, padx=(0, PAD_ITEM), pady=(10, 0), sticky="w")
         self.snap_check = ctk.CTkCheckBox(
             frame, text="キーフレームに吸着", variable=self.snap_var,
-            font=font(12), checkbox_width=18, checkbox_height=18,
+            font=font(12), checkbox_width=19, checkbox_height=19,
             fg_color=COLORS["accent"], hover_color=COLORS["accent_hover"],
             command=self._on_snap_toggle)
-        self.snap_check.grid(row=1, column=4, padx=(0, 10), pady=(2, 10), sticky="w")
+        self.snap_check.grid(row=1, column=4, padx=(0, 12), pady=(3, 12), sticky="w")
 
         # 追加 / クリア
         action = ctk.CTkFrame(frame, fg_color="transparent")
-        action.grid(row=1, column=5, pady=(2, 10), sticky="w")
+        action.grid(row=1, column=5, pady=(3, 12), sticky="w")
         self.add_clip_button = ctk.CTkButton(
-            action, text="＋ 追加", width=92, height=32, font=font(12, "bold"),
-            fg_color=COLORS["clip"], hover_color=COLORS["clip"], text_color=ON_CLIP_TEXT,
-            command=self.add_clip)
+            action, text="＋ 追加", width=94, height=34, font=font(12, "bold"),
+            fg_color=COLORS["clip"], hover_color=COLORS["clip_hover"],
+            text_color=ON_CLIP_TEXT, command=self.add_clip)
         self.add_clip_button.pack(side="left")
-        ctk.CTkButton(action, text="リセット", width=84, height=32, font=font(12),
-                      fg_color=COLORS["panel"], hover_color=COLORS["border"],
-                      command=self.reset_in_out).pack(side="left", padx=6)
+        ctk.CTkButton(action, text="リセット", width=86, height=34, font=font(12),
+                      fg_color=COLORS["panel"], hover_color=COLORS["hover"],
+                      text_color=COLORS["text"],
+                      command=self.reset_in_out).pack(side="left", padx=7)
+
+        # --- 2 段目 --------------------------------------------------
+        # 列をまたぐ 1 枚のフレームに載せる。個別の列に置くと 1 段目の
+        # 列幅まで広がってしまい、狭いウィンドウで右端が切れるため。
+        extra = ctk.CTkFrame(frame, fg_color="transparent")
+        extra.grid(row=2, column=0, columnspan=7, sticky="ew",
+                   padx=PAD_SECTION, pady=(0, 12))
+
+        # 確認再生 (プレロール / ポストロール / ループ)
+        ctk.CTkLabel(extra, text="確認", font=font(11, "bold"),
+                     text_color=COLORS["text_dim"]).grid(
+            row=0, column=0, padx=(0, 8), sticky="w")
+        self.preroll_button = ctk.CTkButton(
+            extra, text="In の {:.0f}秒前から".format(PREROLL_SECONDS),
+            width=124, height=32, font=font(12),
+            fg_color=COLORS["panel"], hover_color=COLORS["hover"],
+            text_color=COLORS["text"], command=self.play_preroll)
+        self.preroll_button.grid(row=0, column=1, padx=(0, 6))
+        self.postroll_button = ctk.CTkButton(
+            extra, text="Out の前後", width=104, height=32, font=font(12),
+            fg_color=COLORS["panel"], hover_color=COLORS["hover"],
+            text_color=COLORS["text"], command=self.play_postroll)
+        self.postroll_button.grid(row=0, column=2, padx=(0, 6))
+        self.loop_switch = ctk.CTkSwitch(
+            extra, text="ループ再生", variable=self.loop_var, font=font(12),
+            command=self._on_loop_toggle, switch_width=34, switch_height=16,
+            progress_color=COLORS["accent"], text_color=COLORS["text"])
+        self.loop_switch.grid(row=0, column=3, padx=(4, 22))
+
+        # クロップ (プレビュー上のドラッグで範囲を決める)
+        ctk.CTkLabel(extra, text="クロップ", font=font(11, "bold"),
+                     text_color=COLORS["text_dim"]).grid(
+            row=0, column=4, padx=(0, 8), sticky="w")
+        crop_row = ctk.CTkFrame(extra, fg_color="transparent")
+        crop_row.grid(row=0, column=5, sticky="w")
+        self.crop_button = ctk.CTkButton(
+            crop_row, text="範囲を指定", width=98, height=32, font=font(12, "bold"),
+            fg_color=COLORS["panel"], hover_color=COLORS["hover"],
+            text_color=COLORS["text"], command=self.toggle_crop_mode)
+        self.crop_button.pack(side="left")
+        self.crop_label = ctk.CTkLabel(
+            crop_row, textvariable=self.crop_info_var, font=font(11, mono=True),
+            text_color=COLORS["text_dim"], anchor="w", width=132)
+        self.crop_label.pack(side="left", padx=(9, 0))
+        self.crop_clear_button = ctk.CTkButton(
+            crop_row, text="解除", width=54, height=32, font=font(12),
+            fg_color=COLORS["panel"], hover_color=COLORS["hover"],
+            text_color=COLORS["text"], command=self.clear_crop)
+        self.crop_clear_button.pack(side="left")
 
     def _build_clip_panel(self, row: int) -> None:
         self.clip_panel = ctk.CTkFrame(self, fg_color=COLORS["panel"], corner_radius=0)
@@ -420,31 +557,45 @@ class SplitApp(_RootWindow):
         self.clip_panel.grid_rowconfigure(1, weight=1)
 
         head = ctk.CTkFrame(self.clip_panel, fg_color="transparent")
-        head.grid(row=0, column=0, columnspan=2, sticky="ew", padx=14, pady=(8, 2))
+        head.grid(row=0, column=0, columnspan=2, sticky="ew", padx=PAD_SECTION,
+                  pady=(10, 4))
         head.grid_columnconfigure(1, weight=1)
         ctk.CTkLabel(head, text="切り出しリスト", font=font(13, "bold"),
                      text_color=COLORS["text"]).grid(row=0, column=0, sticky="w")
         self.clip_summary = ctk.CTkLabel(head, text="0 件", font=font(11, mono=True),
                                          text_color=COLORS["text_dim"])
-        self.clip_summary.grid(row=0, column=1, sticky="w", padx=10)
+        self.clip_summary.grid(row=0, column=1, sticky="w", padx=11)
+        ctk.CTkLabel(head, text="並び順", font=font(11, "bold"),
+                     text_color=COLORS["text_dim"]).grid(row=0, column=2, padx=(0, 6))
+        ctk.CTkOptionMenu(
+            head, variable=self.clip_sort_var, values=list(SORT_MODES),
+            width=104, height=30, font=font(12), command=self._on_clip_sort,
+            fg_color=COLORS["field"], button_color=COLORS["border"],
+            button_hover_color=COLORS["accent"]).grid(row=0, column=3)
 
-        table_wrap = tk.Frame(self.clip_panel, bg=color("panel"), bd=0,
-                              highlightthickness=0)
+        # 一覧も 1px の輪郭で囲んでカードらしく見せる
+        table_wrap = tk.Frame(self.clip_panel, bg=color("field"), bd=0,
+                              highlightthickness=1,
+                              highlightbackground=color("border"),
+                              highlightcolor=color("border"))
         self.table_wrap = table_wrap
-        table_wrap.grid(row=1, column=0, sticky="nsew", padx=(14, 6), pady=(0, 12))
+        table_wrap.grid(row=1, column=0, sticky="nsew", padx=(PAD_SECTION, 8),
+                        pady=(0, 13))
         table_wrap.grid_rowconfigure(0, weight=1)
         table_wrap.grid_columnconfigure(0, weight=1)
 
-        columns = ("no", "in", "out", "dur", "name")
+        columns = ("no", "in", "out", "dur", "name", "note")
         self.tree = ttk.Treeview(
             table_wrap, columns=columns, show="headings", style="Split.Treeview",
             selectmode="browse", height=4)
-        headings = (("no", "#", 46), ("in", "In 点", 130), ("out", "Out 点", 130),
-                    ("dur", "長さ", 110), ("name", "出力名 (空欄=自動)", 320))
+        headings = (("no", "#", 46), ("in", "In 点", 128), ("out", "Out 点", 128),
+                    ("dur", "長さ", 104), ("name", "出力名 (空欄=自動)", 240),
+                    ("note", "メモ / ラベル", 260))
         for key, title, width in headings:
             self.tree.heading(key, text=title)
-            self.tree.column(key, width=width, anchor="center" if key != "name" else "w",
-                             stretch=(key == "name"))
+            self.tree.column(key, width=width,
+                             anchor="center" if key in ("no", "in", "out", "dur") else "w",
+                             stretch=(key == "note"))
         self.tree.grid(row=0, column=0, sticky="nsew")
         self.tree.bind("<<TreeviewSelect>>", self._on_tree_select)
         self.tree.bind("<Double-1>", self._on_tree_double_click)
@@ -455,25 +606,27 @@ class SplitApp(_RootWindow):
         self.tree.configure(yscrollcommand=scroll.set)
 
         side = ctk.CTkFrame(self.clip_panel, fg_color="transparent")
-        side.grid(row=1, column=1, sticky="n", padx=(0, 14), pady=(0, 10))
+        side.grid(row=1, column=1, sticky="n", padx=(0, PAD_SECTION), pady=(0, 11))
 
         def side_button(text, command, position, color=None, hover=None):
             btn = ctk.CTkButton(
-                side, text=text, width=108, height=28, font=font(11),
+                side, text=text, width=110, height=30, font=font(11),
                 fg_color=color or COLORS["panel_alt"],
-                hover_color=hover or COLORS["border"], text_color=COLORS["text"],
+                hover_color=hover or COLORS["hover"],
+                text_color="#ffffff" if color else COLORS["text"],
                 command=command)
-            btn.grid(row=position[0], column=position[1], padx=2, pady=2)
+            btn.grid(row=position[0], column=position[1], padx=3, pady=3)
             return btn
 
         side_button("現在値で更新", self.update_selected_clip, (0, 0))
-        side_button("名前を変更", self.rename_selected_clip, (1, 0))
+        side_button("名前を変更", self.rename_selected_clip, (0, 1))
+        side_button("メモを編集", self.edit_selected_note, (1, 0))
+        side_button("一括リネーム", self.rename_all_clips, (1, 1))
         side_button("▲ 上へ", lambda: self.move_selected_clip(-1), (2, 0))
-        side_button("▼ 下へ", lambda: self.move_selected_clip(1), (3, 0))
-        side_button("時間順に整列", self.sort_clips, (0, 1))
-        side_button("削除", self.remove_selected_clip, (1, 1),
+        side_button("▼ 下へ", lambda: self.move_selected_clip(1), (2, 1))
+        side_button("削除", self.remove_selected_clip, (3, 0),
                     COLORS["danger"], COLORS["danger_hover"])
-        side_button("全て消去", self.clear_clips, (2, 1))
+        side_button("全て消去", self.clear_clips, (3, 1))
 
     def _build_export_panel(self, row: int) -> None:
         frame = ctk.CTkFrame(self, fg_color=COLORS["panel_alt"], corner_radius=0)
@@ -481,97 +634,128 @@ class SplitApp(_RootWindow):
         frame.grid_columnconfigure(1, weight=1)
 
         # --- 保存先 ---
-        ctk.CTkLabel(frame, text="保存先", font=font(11),
+        ctk.CTkLabel(frame, text="保存先", font=font(11, "bold"),
                      text_color=COLORS["text_dim"]).grid(
-            row=0, column=0, padx=(18, 8), pady=(10, 4), sticky="w")
+            row=0, column=0, padx=(PAD_SECTION, 9), pady=(12, 5), sticky="w")
         self.output_entry = ctk.CTkEntry(
-            frame, textvariable=self.output_dir_var, height=32, font=font(12),
+            frame, textvariable=self.output_dir_var, height=34, font=font(12),
             placeholder_text="書き出し先フォルダ")
-        self.output_entry.grid(row=0, column=1, sticky="ew", pady=(10, 4))
-        ctk.CTkButton(frame, text="参照…", width=70, height=32, font=font(12),
-                      fg_color=COLORS["panel"], hover_color=COLORS["border"],
+        self.output_entry.grid(row=0, column=1, sticky="ew", pady=(12, 5))
+        ctk.CTkButton(frame, text="参照…", width=72, height=34, font=font(12),
+                      fg_color=COLORS["panel"], hover_color=COLORS["hover"],
+                      text_color=COLORS["text"],
                       command=self.choose_output_dir).grid(
-            row=0, column=2, padx=6, pady=(10, 4))
-        ctk.CTkButton(frame, text="開く", width=56, height=32, font=font(12),
-                      fg_color=COLORS["panel"], hover_color=COLORS["border"],
+            row=0, column=2, padx=7, pady=(12, 5))
+        ctk.CTkButton(frame, text="開く", width=58, height=34, font=font(12),
+                      fg_color=COLORS["panel"], hover_color=COLORS["hover"],
+                      text_color=COLORS["text"],
                       command=self.reveal_output_dir).grid(
-            row=0, column=3, padx=(0, 18), pady=(10, 4))
+            row=0, column=3, padx=(0, PAD_SECTION), pady=(12, 5))
+
+        # --- ファイル名テンプレート / 結合 ---
+        ctk.CTkLabel(frame, text="ファイル名", font=font(11, "bold"),
+                     text_color=COLORS["text_dim"]).grid(
+            row=1, column=0, padx=(PAD_SECTION, 9), pady=(0, 5), sticky="w")
+        name_row = ctk.CTkFrame(frame, fg_color="transparent")
+        name_row.grid(row=1, column=1, columnspan=3, sticky="ew",
+                      padx=(0, PAD_SECTION), pady=(0, 5))
+        name_row.grid_columnconfigure(0, weight=1)
+        self.name_entry = ctk.CTkEntry(
+            name_row, textvariable=self.name_template_var, height=32,
+            font=font(12, mono=True), placeholder_text=DEFAULT_NAME_TEMPLATE)
+        self.name_entry.grid(row=0, column=0, sticky="ew")
+        self.name_entry.bind("<Return>", lambda _e: self._apply_name_template())
+        self.name_entry.bind("<FocusOut>", lambda _e: self._apply_name_template())
+        ctk.CTkButton(name_row, text="変数…", width=68, height=32, font=font(12),
+                      fg_color=COLORS["panel"], hover_color=COLORS["hover"],
+                      text_color=COLORS["text"],
+                      command=self.show_name_variables).grid(
+            row=0, column=1, padx=(7, 14))
+        self.merge_check = ctk.CTkCheckBox(
+            name_row, text="1 本に結合", variable=self.merge_var,
+            font=font(12), checkbox_width=19, checkbox_height=19,
+            fg_color=COLORS["accent"], hover_color=COLORS["accent_hover"],
+            command=self._on_merge_toggle)
+        self.merge_check.grid(row=0, column=2, sticky="w")
 
         # --- 出力オプション ---
         options = ctk.CTkFrame(frame, fg_color="transparent")
-        options.grid(row=1, column=0, columnspan=4, sticky="ew", padx=18, pady=(2, 4))
+        options.grid(row=2, column=0, columnspan=4, sticky="ew", padx=PAD_SECTION,
+                     pady=(3, 5))
         options.grid_columnconfigure(7, weight=1)
 
         def option_label(text, column):
-            ctk.CTkLabel(options, text=text, font=font(11),
+            ctk.CTkLabel(options, text=text, font=font(11, "bold"),
                          text_color=COLORS["text_dim"]).grid(
-                row=0, column=column, padx=(0, 5))
+                row=0, column=column, padx=(0, PAD_ITEM))
 
         option_label("形式", 0)
         self.container_menu = ctk.CTkOptionMenu(
             options, variable=self.container_var, values=list(OUTPUT_CONTAINERS),
-            width=104, height=30, font=font(12), command=self._on_export_option_change,
-            fg_color=COLORS["panel"], button_color=COLORS["border"],
+            width=106, height=32, font=font(12), command=self._on_export_option_change,
+            fg_color=COLORS["field"], button_color=COLORS["border"],
             button_hover_color=COLORS["accent"])
-        self.container_menu.grid(row=0, column=1, padx=(0, 14))
+        self.container_menu.grid(row=0, column=1, padx=(0, 16))
 
         option_label("音声", 2)
         self.audio_menu = ctk.CTkOptionMenu(
             options, variable=self.audio_mode_var, values=list(AUDIO_MODES),
-            width=168, height=30, font=font(12), command=self._on_export_option_change,
-            fg_color=COLORS["panel"], button_color=COLORS["border"],
+            width=170, height=32, font=font(12), command=self._on_export_option_change,
+            fg_color=COLORS["field"], button_color=COLORS["border"],
             button_hover_color=COLORS["accent"])
-        self.audio_menu.grid(row=0, column=3, padx=(0, 14))
+        self.audio_menu.grid(row=0, column=3, padx=(0, 16))
 
         option_label("画質", 4)
         self.preset_menu = ctk.CTkOptionMenu(
             options, variable=self.preset_var, values=list(VIDEO_PRESETS),
-            width=126, height=30, font=font(12), command=self._on_export_option_change,
-            fg_color=COLORS["panel"], button_color=COLORS["border"],
+            width=128, height=32, font=font(12), command=self._on_export_option_change,
+            fg_color=COLORS["field"], button_color=COLORS["border"],
             button_hover_color=COLORS["accent"])
-        self.preset_menu.grid(row=0, column=5, padx=(0, 16))
+        self.preset_menu.grid(row=0, column=5, padx=(0, 18))
 
         self.copy_check = ctk.CTkCheckBox(
             options, text="高速無劣化カット", variable=self.copy_var,
-            font=font(12), checkbox_width=18, checkbox_height=18,
+            font=font(12), checkbox_width=19, checkbox_height=19,
             fg_color=COLORS["accent"], hover_color=COLORS["accent_hover"],
             command=self._on_export_option_change)
         self.copy_check.grid(row=0, column=6, sticky="w")
 
         # --- 進捗と実行ボタン ---
         bottom = ctk.CTkFrame(frame, fg_color="transparent")
-        bottom.grid(row=2, column=0, columnspan=4, sticky="ew", padx=18, pady=(0, 10))
+        bottom.grid(row=3, column=0, columnspan=4, sticky="ew", padx=PAD_SECTION,
+                    pady=(0, 12))
         bottom.grid_columnconfigure(0, weight=1)
 
+        # 進捗バーは角丸のピル形に (0 の直角はこの画面で唯一浮いていた)
         self.progress = ctk.CTkProgressBar(
-            bottom, height=8, corner_radius=0,
-            fg_color=COLORS["panel"], progress_color=COLORS["accent"])
+            bottom, height=6, corner_radius=RADIUS_PILL,
+            fg_color=COLORS["track"], progress_color=COLORS["accent"])
         self.progress.grid(row=0, column=0, sticky="ew", pady=(0, 2))
         self.progress.set(0)
         ctk.CTkLabel(bottom, textvariable=self.progress_var, font=font(11, mono=True),
                      text_color=COLORS["text_dim"], width=180, anchor="e").grid(
-            row=0, column=1, padx=(12, 12))
+            row=0, column=1, padx=(14, 14))
 
         self.export_button = ctk.CTkButton(
-            bottom, text="書き出し", width=140, height=36, font=font(14, "bold"),
+            bottom, text="書き出し", width=144, height=38, font=font(14, "bold"),
             fg_color=COLORS["accent"], hover_color=COLORS["accent_hover"],
             command=self.start_export)
         self.export_button.grid(row=0, column=2)
         self.cancel_button = ctk.CTkButton(
-            bottom, text="中止", width=72, height=36, font=font(13),
+            bottom, text="中止", width=74, height=38, font=font(13),
             fg_color=COLORS["danger"], hover_color=COLORS["danger_hover"],
             command=self.cancel_export, state="disabled")
-        self.cancel_button.grid(row=0, column=3, padx=(8, 0))
+        self.cancel_button.grid(row=0, column=3, padx=(9, 0))
 
     def _build_statusbar(self, row: int) -> None:
-        bar = ctk.CTkFrame(self, fg_color=COLORS["panel"], corner_radius=0, height=28)
+        bar = ctk.CTkFrame(self, fg_color=COLORS["panel"], corner_radius=0, height=30)
         bar.grid(row=row, column=0, sticky="ew")
         bar.grid_columnconfigure(0, weight=1)
         bar.grid_propagate(False)
         self.status_label = ctk.CTkLabel(
             bar, textvariable=self.status_var, font=font(11),
             text_color=COLORS["text_dim"], anchor="w")
-        self.status_label.grid(row=0, column=0, sticky="ew", padx=16)
+        self.status_label.grid(row=0, column=0, sticky="ew", padx=PAD_SECTION)
         self.fps_switch = ctk.CTkSwitch(
             bar, text="FPS表示", variable=self.show_fps_var,
             font=font(10), command=self._on_fps_toggle,
@@ -587,6 +771,9 @@ class SplitApp(_RootWindow):
         ctk.CTkLabel(bar, textvariable=self.media_info_var, font=font(10, mono=True),
                      text_color=COLORS["text_dim"], anchor="e").grid(
             row=0, column=3, sticky="e", padx=(0, 14))
+        ctk.CTkLabel(bar, textvariable=self.source_var, font=font(10, mono=True),
+                     text_color=COLORS["accent"], anchor="e").grid(
+            row=0, column=4, sticky="e", padx=(0, 14))
         self.ffmpeg_label = ctk.CTkLabel(bar, text="", font=font(10, mono=True),
                                          text_color=COLORS["text_dim"], anchor="e")
         self.ffmpeg_label.grid(row=0, column=5, sticky="e", padx=(0, 16))
@@ -613,6 +800,15 @@ class SplitApp(_RootWindow):
             "<Escape>": lambda e: self._guard(self.cancel_export),
             "<Control-o>": lambda e: self._guard(self.open_video),
             "<Command-o>": lambda e: self._guard(self.open_video),
+            "<Control-O>": lambda e: self._guard(self.open_folder),
+            "<Command-O>": lambda e: self._guard(self.open_folder),
+            "<Control-s>": lambda e: self._guard(self.save_project),
+            "<Command-s>": lambda e: self._guard(self.save_project),
+            "<Control-S>": lambda e: self._guard(
+                lambda: self.save_project(as_new=True)),
+            "<Command-S>": lambda e: self._guard(
+                lambda: self.save_project(as_new=True)),
+            "<l>": lambda e: self._guard(self.toggle_loop),
             "<Control-e>": lambda e: self._guard(self.start_export),
             "<Command-e>": lambda e: self._guard(self.start_export),
         }
@@ -656,7 +852,10 @@ class SplitApp(_RootWindow):
         return event.action if event is not None else None
 
     def _on_drop_leave(self, event=None):
-        self.canvas.configure(highlightthickness=0)
+        # 平常時の 1px スモーキー枠に戻す (0 にすると輪郭が消えてしまう)
+        self.canvas.configure(highlightthickness=1,
+                              highlightbackground=color("border"),
+                              highlightcolor=color("border"))
         if not self.engine.is_loaded:
             self._draw_placeholder()
         return event.action if event is not None else None
@@ -671,6 +870,12 @@ class SplitApp(_RootWindow):
         except tk.TclError:
             paths = [event.data]
 
+        folders = [p for p in paths if os.path.isdir(p)]
+        if folders:
+            # フォルダを落とされたら連続タイムラインとして読み込む
+            self.load_folder(folders[0])
+            return event.action
+
         videos = [p for p in paths
                   if os.path.splitext(p)[1].lower() in SUPPORTED_EXTENSIONS
                   and os.path.isfile(p)]
@@ -679,11 +884,16 @@ class SplitApp(_RootWindow):
                 "対応していないファイルです（MP4 / MOV / AVI / MKV / WebM）。", error=True)
             return event.action
 
-        self.load_video(videos[0])
         if len(videos) > 1:
-            # load_video がステータスを更新した後に上書きする
-            self._set_status("{} 件ドロップされました。{} を読み込みました。".format(
-                len(videos), os.path.basename(videos[0])))
+            # 複数ファイルのドロップは「連結タイムライン」として扱う
+            chosen = PlaylistDialog(self, playlist_mod.sort_paths(videos),
+                                    os.path.dirname(videos[0])).show()
+            if not chosen:
+                self._set_status("読み込みを取りやめました。")
+                return event.action
+            self.load_sources(chosen[0])
+        else:
+            self.load_video(videos[0])
         return event.action
 
     # ==================================================================
@@ -706,11 +916,17 @@ class SplitApp(_RootWindow):
         self._applied_mode = current_mode()
         setup_ttk_styles(self)          # Treeview は ttk なので再設定が要る
         self.timeline.apply_theme()
-        self.canvas.configure(bg=color("preview_bg"))
-        self.table_wrap.configure(bg=color("panel"))
+        self.canvas.configure(bg=color("preview_bg"),
+                              highlightbackground=color("border"),
+                              highlightcolor=color("border"))
+        self.table_wrap.configure(bg=color("field"),
+                                  highlightbackground=color("border"),
+                                  highlightcolor=color("border"))
         if self.engine.is_loaded:
-            # 背景色が変わったのでフレームを描き直す
-            self.engine.seek(self.engine.position)
+            # 背景色が変わったのでフレームを描き直す。
+            # seek() を使うと音声まで張り直されて再生中に音が途切れる。
+            self.engine.refresh_frame()
+            self._sync_crop_overlay()
         else:
             self._draw_placeholder()
 
@@ -749,12 +965,68 @@ class SplitApp(_RootWindow):
     # 書き出しオプション
     # ==================================================================
     def export_settings(self) -> ExportSettings:
+        width, height = self.engine.size
         return ExportSettings(
             stream_copy=bool(self.copy_var.get()),
             container=self.container_var.get(),
             audio_mode=self.audio_mode_var.get(),
             video_preset=self.preset_var.get(),
+            # 割合で持っているクロップ範囲を、ここで実ピクセルへ直す
+            crop=CropRect.from_ratio(self.crop_rect, width, height),
         )
+
+    def name_template(self) -> str:
+        """使用するファイル名テンプレート (不正なら既定へ落とす)。"""
+        template = self.name_template_var.get().strip()
+        if not template or template_error(template):
+            return DEFAULT_NAME_TEMPLATE
+        return template
+
+    def _example_filename(self, template: str = "") -> str:
+        """いまの設定で 1 件目に付く名前 (テンプレートの確認用)。"""
+        template = template or self.name_template_var.get().strip()
+        source = self.source_path or "sample.mp4"
+        stem, source_ext = os.path.splitext(os.path.basename(source))
+        clip = self.current_clip() or Clip(0.0, 5.0)
+        ext = self.export_settings().output_extension(source_ext)
+        return render_name(template, stem, 1, clip) + ext
+
+    def _apply_name_template(self) -> None:
+        """入力されたテンプレートを検証して、問題があれば知らせる。"""
+        template = self.name_template_var.get().strip()
+        if not template:
+            template = DEFAULT_NAME_TEMPLATE
+            self.name_template_var.set(template)
+        error = template_error(template)
+        if error:
+            self._set_status("ファイル名テンプレート: {}".format(error), error=True)
+            return
+        self.settings["name_template"] = template
+        self._set_status("ファイル名の例: {}".format(self._example_filename(template)))
+
+    def show_name_variables(self) -> None:
+        """テンプレートで使える変数の一覧を出す。"""
+        lines = ["書き出しファイル名に使える変数", ""]
+        for token, description, example in NAME_TEMPLATE_VARIABLES:
+            lines.append("  {:<11} {}".format(token, description))
+        lines += [
+            "",
+            "記述例: {stem}_{index:02d}_{start_tc}-{end_tc}",
+            "いまの設定での出力例: {}".format(self._example_filename()),
+            "",
+            "・{index:02d} のように桁数を指定できます。",
+            "・リストで個別に名前を付けたクリップは、その名前が優先されます。",
+            "・「1 本に結合」で書き出したファイルには {} が付きます。".format(MERGE_SUFFIX),
+        ]
+        messagebox.showinfo(APP_NAME, "\n".join(lines))
+
+    def _on_merge_toggle(self) -> None:
+        if self.merge_var.get():
+            self._set_status(
+                "結合: リストのクリップを 1 本に繋いで書き出します（ハイライト作成）。")
+        else:
+            self._set_status("結合: OFF（クリップごとに 1 ファイル）")
+        self._update_ui_state()
 
     def _on_export_option_change(self, _value=None) -> None:
         """選択内容に応じて、使えなくなる項目を無効化する。"""
@@ -770,6 +1042,155 @@ class SplitApp(_RootWindow):
         if forced and self.copy_var.get():
             message += "（この設定では再エンコードが必要です）"
         self._set_status(message)
+
+    # ==================================================================
+    # クロップ
+    # ==================================================================
+    def toggle_crop_mode(self) -> None:
+        """プレビュー上のドラッグで切り抜き範囲を決めるモードの ON/OFF。"""
+        if not self.engine.is_loaded:
+            self._set_status("先に動画を読み込んでください。", error=True)
+            return
+        active = not self.crop_var.get()
+        self.crop_var.set(active)
+        self.crop_button.configure(
+            text="指定を終了" if active else "範囲を指定",
+            fg_color=COLORS["accent"] if active else COLORS["panel"],
+            hover_color=COLORS["accent_hover"] if active else COLORS["hover"],
+            text_color="#ffffff" if active else COLORS["text"])
+        try:
+            self.canvas.configure(cursor="crosshair" if active else "")
+        except tk.TclError:
+            pass
+        self._sync_crop_overlay()
+        if active:
+            self._set_status(
+                "プレビュー上をドラッグして、切り出したい範囲を囲んでください。")
+        else:
+            self._set_status("クロップ範囲の指定を終了しました。")
+
+    def clear_crop(self) -> None:
+        """クロップを解除して全体を書き出す状態に戻す。"""
+        if self.crop_rect is None:
+            self._set_status("クロップは設定されていません。")
+            return
+        self.crop_rect = None
+        self.crop_info_var.set("全体")
+        self._sync_crop_overlay()
+        self._on_export_option_change()
+        self._set_status("クロップを解除しました。")
+
+    def _image_rect(self) -> Optional[Tuple[float, float, float, float]]:
+        """プレビュー内で映像が占めている矩形 (キャンバス座標)。"""
+        if self._photo_size is None or not self.engine.is_loaded:
+            return None
+        width, height = self._photo_size
+        center_x, center_y = self._canvas_center
+        return (center_x - width / 2.0, center_y - height / 2.0,
+                center_x + width / 2.0, center_y + height / 2.0)
+
+    def _on_canvas_press(self, event):
+        # クロップ編集中だけドラッグを横取りする (通常は従来どおり再生トグル)
+        if self.crop_var.get() and self._image_rect() is not None:
+            self._crop_drag = (event.x, event.y)
+            return
+        self._crop_drag = None
+        self.toggle_play()
+
+    def _on_canvas_drag(self, event):
+        if self._crop_drag is not None:
+            self._draw_crop_rect(self._crop_drag, (event.x, event.y), dragging=True)
+
+    def _on_canvas_release(self, event):
+        start, self._crop_drag = self._crop_drag, None
+        if start is not None:
+            self._commit_crop(start, (event.x, event.y))
+
+    def _commit_crop(self, start, end) -> None:
+        """ドラッグした矩形を割合に直して保持する。"""
+        rect = self._image_rect()
+        if rect is None:
+            return
+        left, top, right, bottom = rect
+        x0, x1 = sorted((float(start[0]), float(end[0])))
+        y0, y1 = sorted((float(start[1]), float(end[1])))
+        x0, x1 = max(x0, left), min(x1, right)
+        y0, y1 = max(y0, top), min(y1, bottom)
+        if x1 - x0 < 12 or y1 - y0 < 12:
+            self._sync_crop_overlay()
+            self._set_status("範囲が小さすぎます。もう少し広く囲んでください。",
+                             error=True)
+            return
+        span_x = max(1.0, right - left)
+        span_y = max(1.0, bottom - top)
+        self.crop_rect = ((x0 - left) / span_x, (y0 - top) / span_y,
+                          (x1 - x0) / span_x, (y1 - y0) / span_y)
+        self._update_crop_label()
+        self._sync_crop_overlay()
+        self._on_export_option_change()
+
+    def _update_crop_label(self) -> None:
+        crop = CropRect.from_ratio(self.crop_rect, *self.engine.size)
+        if crop is None:
+            self.crop_rect = None       # 全面の指定はクロップ無しと同じ
+            self.crop_info_var.set("全体")
+            return
+        self.crop_info_var.set(crop.describe())
+        self._set_status("クロップ範囲 {} に設定しました（再エンコードで書き出します）。"
+                         .format(crop.describe()))
+
+    def _sync_crop_overlay(self) -> None:
+        """保持しているクロップ範囲をプレビューへ描き直す。
+
+        フレームを描くたびに呼ぶと重いので、画像を作り直したときと
+        範囲を変えたときだけ呼ぶ (tag=crop のアイテムだけを差し替える)。
+        """
+        self.canvas.delete("crop")
+        rect = self._image_rect()
+        if rect is None or self.crop_rect is None:
+            return
+        left, top, right, bottom = rect
+        rx, ry, rw, rh = self.crop_rect
+        span_x, span_y = right - left, bottom - top
+        self._draw_crop_rect(
+            (left + rx * span_x, top + ry * span_y),
+            (left + (rx + rw) * span_x, top + (ry + rh) * span_y))
+
+    def _draw_crop_rect(self, start, end, dragging: bool = False) -> None:
+        """切り抜き枠を描く。範囲外はディザで暗く落として残る部分を示す。"""
+        self.canvas.delete("crop")
+        rect = self._image_rect()
+        if rect is None:
+            return
+        left, top, right, bottom = rect
+        x0, x1 = sorted((float(start[0]), float(end[0])))
+        y0, y1 = sorted((float(start[1]), float(end[1])))
+        x0, x1 = max(x0, left), min(x1, right)
+        y0, y1 = max(y0, top), min(y1, bottom)
+
+        tint, shade = color("crop"), color("crop_shade")
+        for ax0, ay0, ax1, ay1 in ((left, top, right, y0),
+                                   (left, y1, right, bottom),
+                                   (left, y0, x0, y1),
+                                   (x1, y0, right, y1)):
+            if ax1 > ax0 and ay1 > ay0:
+                self.canvas.create_rectangle(
+                    ax0, ay0, ax1, ay1, fill=shade, outline="",
+                    stipple="gray50", tags="crop")
+        self.canvas.create_rectangle(x0, y0, x1, y1, outline=tint, width=2,
+                                     tags="crop")
+        for cx, cy in ((x0, y0), (x1, y0), (x0, y1), (x1, y1)):
+            self.canvas.create_rectangle(cx - 4, cy - 4, cx + 4, cy + 4,
+                                         fill=tint, outline="", tags="crop")
+        if dragging:
+            source_w, source_h = self.engine.size
+            span_x = max(1.0, right - left)
+            span_y = max(1.0, bottom - top)
+            label = "{} x {}".format(int(round((x1 - x0) / span_x * source_w)),
+                                     int(round((y1 - y0) / span_y * source_h)))
+            self.canvas.create_text(
+                (x0 + x1) / 2.0, max(top + 12, y0 - 12), text=label,
+                fill=tint, font=(UI_FAMILY, 11, "bold"), tags="crop")
 
     # ==================================================================
     # 音声
@@ -801,40 +1222,131 @@ class SplitApp(_RootWindow):
         if path:
             self.load_video(path)
 
+    def open_folder(self) -> None:
+        """フォルダ内の動画をまとめて 1 本の連続タイムラインとして開く。"""
+        initial = self.settings.get("last_dir") or os.path.expanduser("~")
+        folder = filedialog.askdirectory(title="動画フォルダを選択",
+                                         initialdir=initial)
+        if folder:
+            self.load_folder(folder)
+
+    def load_folder(self, folder: str) -> None:
+        """フォルダを走査し、並びを確認してから連続タイムラインにする。"""
+        found = playlist_mod.scan_folder(folder)
+        if not found:
+            messagebox.showwarning(APP_NAME, (
+                "このフォルダには対応する動画がありませんでした。\n\n{}\n\n"
+                "対応形式: {}").format(
+                    folder, " / ".join(e.lstrip(".").upper()
+                                       for e in SUPPORTED_EXTENSIONS)))
+            return
+        truncated = 0
+        if len(found) > playlist_mod.MAX_PARTS:
+            truncated = len(found) - playlist_mod.MAX_PARTS
+            found = found[:playlist_mod.MAX_PARTS]
+
+        sort_mode = self.settings.get("playlist_sort", playlist_mod.SORT_NAME)
+        found = playlist_mod.sort_paths(found, sort_mode)
+        chosen = PlaylistDialog(self, found, folder, sort_mode).show()
+        if not chosen:
+            self._set_status("フォルダの読み込みを取りやめました。")
+            return
+        paths, sort_mode = chosen
+        self.settings["playlist_sort"] = sort_mode
+        self.settings["last_dir"] = folder
+        if truncated:
+            self._set_status(
+                "ファイルが多いため先頭 {} 件だけを読み込みます（{} 件を除外）。".format(
+                    playlist_mod.MAX_PARTS, truncated))
+        self.load_sources(paths)
+
     def load_video(self, path: str) -> None:
+        """1 本の動画を読み込む。"""
+        self.load_sources([path])
+
+    def load_sources(self, paths: Sequence[str], keep_clips: bool = False) -> bool:
+        """1 本または複数本を読み込む。
+
+        2 本以上を渡すと、ffmpeg の concat demuxer を使って「切れ目のない
+        1 本」として扱う。タイムラインの時間軸も連結後のものになるので、
+        In/Out もクリップもファイルをまたいで指定できる。
+
+        keep_clips はプロジェクトの復元用で、読み込み後にクリップを
+        入れ直す場合に一覧の初期化を抑える。
+        """
         if self.exporter is not None and self.exporter.is_alive():
             self._set_status("書き出し中は別の動画を読み込めません。", error=True)
-            return
-        self._set_status("読み込み中… {}".format(os.path.basename(path)))
-        self.update_idletasks()
+            return False
+        paths = [p for p in paths if p]
+        if not paths:
+            return False
+
+        new_playlist = None
+        if len(paths) == 1:
+            source_path, info = paths[0], None
+            self._set_status("読み込み中… {}".format(os.path.basename(paths[0])))
+            self.update_idletasks()
+        else:
+            def progress(done: int, total: int, name: str) -> None:
+                self._set_status("読み込み中… {}/{} {}".format(done + 1, total, name))
+                self.update_idletasks()
+
+            new_playlist = playlist_mod.build(paths, on_progress=progress)
+            if not len(new_playlist):
+                messagebox.showerror(APP_NAME, "読み込める動画がありませんでした。")
+                self._set_status("読み込みに失敗しました。", error=True)
+                return False
+            source_path = new_playlist.concat_path()
+            info = new_playlist.media_info()
+
         try:
-            info = self.engine.load(path)
+            info = self.engine.load(source_path, info=info)
         except (VideoOpenError, FFmpegNotFound, Exception) as exc:
+            if new_playlist is not None:
+                new_playlist.close()
             messagebox.showerror(APP_NAME, "動画を読み込めませんでした。\n\n{}".format(exc))
             self._set_status("読み込みに失敗しました。", error=True)
-            return
+            return False
 
-        self.source_path = path
+        # 以前のプレイリストの一時ファイルを片付ける
+        if self.playlist is not None and self.playlist is not new_playlist:
+            self.playlist.close()
+        self.playlist = new_playlist
+        self.source_path = source_path
+        self.source_paths = list(paths)
         self.info = info
-        self.settings["last_dir"] = os.path.dirname(path)
+        self.settings["last_dir"] = os.path.dirname(paths[0])
 
         duration = self.engine.duration
         self.in_point = 0.0
         self.out_point = duration
-        self.clips.clear()
-        self._selected_index = None
-        self._refresh_clip_table()
+        if not keep_clips:
+            self.clips.clear()
+            self._selected_index = None
+            self._refresh_clip_table()
 
-        # キーフレームとサムネイルをバックグラウンドで集める
+        # 解像度が変わると割合の意味が変わるので、クロップは持ち越さない
+        if self.crop_var.get():
+            self.toggle_crop_mode()
+        self.crop_rect = None
+        self.crop_info_var.set("全体")
+
+        # キーフレーム・サムネイル・波形をバックグラウンドで集める
         self.keyframes = []
         self.timeline.clear_media()
+        self.timeline.set_boundaries(
+            new_playlist.boundaries() if new_playlist else [])
         self.analysis_var.set("解析中…")
-        self.analyzer.start(path, duration, self.engine.size)
+        self.analyzer.start(source_path, duration, self.engine.size)
+        self._start_waveform()
 
-        self.title("{} — {}".format(APP_NAME, os.path.basename(path)))
-        self.file_label.configure(text=os.path.basename(path), text_color=COLORS["text"])
+        label = self._source_label()
+        self.title("{} — {}".format(APP_NAME, label))
+        self.file_label.configure(text=label, text_color=COLORS["text"])
         self.duration_var.set("/ " + format_timecode(duration))
         self.timeline.set_duration(duration)
+        self.source_var.set("連結 {} ファイル".format(len(paths))
+                            if new_playlist else "")
 
         self._apply_audio_settings()
 
@@ -849,13 +1361,201 @@ class SplitApp(_RootWindow):
         self.media_info_var.set("  ".join(parts))
 
         if not self.output_dir_var.get().strip():
-            self.output_dir_var.set(os.path.dirname(path))
+            self.output_dir_var.set(os.path.dirname(paths[0]))
 
         self._sync_canvas_size()
         self.engine.seek(0.0)
         self._sync_in_out()
         self._update_ui_state()
-        self._set_status("読み込みました。I キーで In 点、O キーで Out 点を指定できます。")
+
+        if new_playlist is not None:
+            odd = playlist_mod.mismatched(new_playlist)
+            self._set_status("{} を連続タイムラインとして読み込みました（{}）。".format(
+                label, new_playlist.describe()))
+            if odd:
+                messagebox.showwarning(APP_NAME, (
+                    "解像度が異なるファイルが含まれています。\n"
+                    "連結再生が乱れる場合は、そのファイルを外してください。\n\n"
+                    "・" + "\n・".join(odd[:6])))
+        else:
+            self._set_status(
+                "読み込みました。I キーで In 点、O キーで Out 点を指定できます。")
+        return True
+
+    # ------------------------------------------------------------------
+    def _source_label(self) -> str:
+        """画面に出す読み込み元の名前。"""
+        if self.playlist is not None and self.playlist.is_multi:
+            folder = os.path.basename(os.path.dirname(self.source_paths[0]))
+            return "{} ({} ファイル)".format(folder or "連結", len(self.source_paths))
+        if self.source_paths:
+            return os.path.basename(self.source_paths[0])
+        return "動画が選択されていません"
+
+    def _naming_path(self) -> str:
+        """ファイル名テンプレートの {stem} と「元と同じ」拡張子の基準。
+
+        連結タイムラインでは入力がリストファイルなので、そのままだと
+        一時ファイル名が出力名になってしまう。フォルダ名 + 先頭ファイルの
+        拡張子を持つ架空のパスを作って基準にする。
+        """
+        if not self.source_paths:
+            return self.source_path or ""
+        first = self.source_paths[0]
+        if self.playlist is None or not self.playlist.is_multi:
+            return first
+        folder = os.path.dirname(first)
+        stem = os.path.basename(folder) or os.path.splitext(os.path.basename(first))[0]
+        return os.path.join(folder, stem + os.path.splitext(first)[1])
+
+    def _segments_for(self, clip: Clip) -> List[Tuple[str, float, float]]:
+        """クリップを「元ファイル単位の区間」へ割り戻す。
+
+        連結タイムラインでファイルをまたぐ範囲は複数の区間になり、
+        書き出し側が個別に切り出してから連結する。
+        """
+        if self.playlist is not None and self.playlist.is_multi:
+            return self.playlist.segments(clip.start, clip.end)
+        return [(self.source_path or "", clip.start, clip.end)]
+
+    # ==================================================================
+    # プロジェクト
+    # ==================================================================
+    def _collect_project(self) -> project_mod.ProjectData:
+        """いまの作業状態をプロジェクトの形にまとめる。"""
+        low, high = self._range()
+        return project_mod.ProjectData(
+            paths=list(self.source_paths),
+            clips=[Clip(c.start, c.end, c.name, c.note, c.seq) for c in self.clips],
+            in_point=low, out_point=high,
+            position=self.engine.position if self.engine.is_loaded else 0.0,
+            output_dir=self.output_dir_var.get().strip(),
+            container=self.container_var.get(),
+            audio_mode=self.audio_mode_var.get(),
+            video_preset=self.preset_var.get(),
+            stream_copy=bool(self.copy_var.get()),
+            snap_keyframes=bool(self.snap_var.get()),
+            name_template=self.name_template_var.get().strip() or DEFAULT_NAME_TEMPLATE,
+            merge_clips=bool(self.merge_var.get()),
+            crop=tuple(self.crop_rect) if self.crop_rect else None,
+            mode=self.mode_var.get(),
+            show_waveform=bool(self.show_wave_var.get()),
+            loop=bool(self.loop_var.get()),
+        )
+
+    def save_project(self, as_new: bool = False) -> None:
+        """作業状態を .splitproj へ保存する。"""
+        if not self.source_paths:
+            self._set_status("先に動画を読み込んでください。", error=True)
+            return
+        path = self.project_path
+        if as_new or not path:
+            path = filedialog.asksaveasfilename(
+                title="プロジェクトを保存", parent=self,
+                defaultextension=project_mod.PROJECT_EXTENSION,
+                initialfile=project_mod.default_filename(self.source_paths),
+                initialdir=(os.path.dirname(self.project_path) if self.project_path
+                            else os.path.dirname(self.source_paths[0])),
+                filetypes=project_mod.PROJECT_FILETYPES)
+            if not path:
+                return
+        try:
+            project_mod.save(path, self._collect_project())
+        except OSError as exc:
+            messagebox.showerror(APP_NAME, "保存できませんでした。\n{}".format(exc))
+            self._set_status("プロジェクトを保存できませんでした。", error=True)
+            return
+        self.project_path = path
+        self._update_title()
+        self._set_status("プロジェクトを保存しました: {}".format(os.path.basename(path)))
+
+    def open_project(self) -> None:
+        """保存したプロジェクトを開いて作業状態を復元する。"""
+        initial = os.path.dirname(self.project_path) if self.project_path \
+            else (self.settings.get("last_dir") or os.path.expanduser("~"))
+        path = filedialog.askopenfilename(
+            title="プロジェクトを開く", initialdir=initial,
+            filetypes=project_mod.PROJECT_FILETYPES)
+        if path:
+            self.load_project(path)
+
+    def load_project(self, path: str) -> bool:
+        try:
+            data = project_mod.load(path)
+        except project_mod.ProjectError as exc:
+            messagebox.showerror(APP_NAME, "プロジェクトを開けませんでした。\n\n{}".format(exc))
+            self._set_status("プロジェクトを開けませんでした。", error=True)
+            return False
+
+        missing = project_mod.missing_files(data)
+        if missing:
+            keep = [p for p in data.paths if p not in missing]
+            message = "見つからないファイルがあります。\n\n・" + \
+                "\n・".join(os.path.basename(m) for m in missing[:8])
+            if not keep:
+                messagebox.showerror(APP_NAME, message)
+                return False
+            if not messagebox.askyesno(
+                    APP_NAME, message + "\n\n残りの {} ファイルだけで開きますか？".format(
+                        len(keep))):
+                return False
+            data.paths = keep
+
+        if not self.load_sources(data.paths, keep_clips=True):
+            return False
+        self._apply_project(data)
+        self.project_path = path
+        self._update_title()
+        self._set_status("プロジェクトを開きました: {}（{}）".format(
+            os.path.basename(path), data.describe()))
+        return True
+
+    def _apply_project(self, data: project_mod.ProjectData) -> None:
+        """読み込んだプロジェクトの内容を画面へ反映する。"""
+        self.clips.clear()
+        for clip in data.clips:
+            self.clips.add(clip)
+        self._selected_index = None
+
+        duration = self.engine.duration
+        self.in_point = data.in_point if data.in_point is not None else 0.0
+        self.out_point = data.out_point if data.out_point is not None else duration
+        self.in_point = max(0.0, min(self.in_point, duration))
+        self.out_point = max(0.0, min(self.out_point, duration))
+
+        if data.output_dir:
+            self.output_dir_var.set(data.output_dir)
+        self.container_var.set(data.container)
+        self.audio_mode_var.set(data.audio_mode)
+        self.preset_var.set(data.video_preset)
+        self.copy_var.set(bool(data.stream_copy))
+        self.snap_var.set(bool(data.snap_keyframes))
+        self.name_template_var.set(data.name_template)
+        self.merge_var.set(bool(data.merge_clips))
+        self.loop_var.set(bool(data.loop))
+        if data.mode in (MODE_SINGLE, MODE_BATCH):
+            self.mode_var.set(data.mode)
+            self._on_mode_change(data.mode)
+        if bool(data.show_waveform) != bool(self.show_wave_var.get()):
+            self.show_wave_var.set(bool(data.show_waveform))
+            self._on_waveform_toggle()
+
+        self.crop_rect = tuple(data.crop) if data.crop else None
+        self._update_crop_label()
+        self._sync_crop_overlay()
+
+        self._refresh_clip_table()
+        self._sync_in_out()
+        self._on_export_option_change()
+        if data.position:
+            self.engine.seek(max(0.0, min(data.position, duration)))
+
+    def _update_title(self) -> None:
+        name = self._source_label()
+        if self.project_path:
+            name = "{} — {}".format(
+                os.path.splitext(os.path.basename(self.project_path))[0], name)
+        self.title("{} — {}".format(APP_NAME, name))
 
     # ==================================================================
     # 再生コントロール
@@ -863,6 +1563,8 @@ class SplitApp(_RootWindow):
     def toggle_play(self) -> None:
         if not self.engine.is_loaded:
             return
+        # 手で再生し直したら確認再生の自動停止は解除する
+        self._review_until = None
         self.engine.toggle()
         self._update_play_button()
 
@@ -871,6 +1573,7 @@ class SplitApp(_RootWindow):
         self.play_button.configure(text="⏸  一時停止" if playing else "▶  再生")
 
     def _on_timeline_seek(self, seconds: float) -> None:
+        self._review_until = None      # 手で動かしたら確認再生は打ち切る
         self.engine.seek(seconds)
         self.position_var.set(format_timecode(seconds))
 
@@ -882,6 +1585,80 @@ class SplitApp(_RootWindow):
             self.engine.play()
             self._resume_after_scrub = False
         self._update_play_button()
+
+    def toggle_loop(self) -> None:
+        self.loop_var.set(not self.loop_var.get())
+        self._on_loop_toggle()
+
+    def _on_loop_toggle(self) -> None:
+        """In-Out 区間の繰り返し再生。"""
+        active = bool(self.loop_var.get())
+        self.settings["loop"] = active
+        if not active:
+            self._set_status("ループ再生: OFF")
+            return
+        low, high = self._range()
+        if low is None or high is None or high - low < MIN_CLIP_DURATION:
+            self._set_status("ループする区間がありません。In/Out を指定してください。",
+                             error=True)
+            return
+        self._review_until = None
+        self._set_status("ループ再生: ON（{} 〜 {} を繰り返します）".format(
+            format_timecode(low), format_timecode(high)))
+        if self.engine.is_loaded and not (low <= self.engine.position < high):
+            self.engine.seek(low)
+
+    def play_preroll(self) -> None:
+        """In 点の手前から再生して、切り位置を確かめる。"""
+        self._play_review(self.in_point, -PREROLL_SECONDS, REVIEW_TAIL_SECONDS,
+                          "In")
+
+    def play_postroll(self) -> None:
+        """Out 点の直前から、その少し後ろまで再生する。"""
+        self._play_review(self.out_point, -REVIEW_TAIL_SECONDS, POSTROLL_SECONDS,
+                          "Out")
+
+    def _play_review(self, target: Optional[float], lead: float, tail: float,
+                     label: str) -> None:
+        """target の周辺だけを再生して自動で止まる (確認再生)。"""
+        if not self.engine.is_loaded:
+            self._set_status("先に動画を読み込んでください。", error=True)
+            return
+        if target is None:
+            self._set_status("{} 点が指定されていません。".format(label), error=True)
+            return
+        duration = self.engine.duration
+        start = max(0.0, min(target + lead, duration))
+        stop = max(start + 0.05, min(target + tail, duration))
+        self._review_until = stop
+        self.engine.seek(start)
+        self.engine.play()
+        self._update_play_button()
+        self._set_status("{} 点を確認再生します（{} → {}）。".format(
+            label, format_timecode(start), format_timecode(stop)))
+
+    def _check_playback_range(self, position: float) -> None:
+        """確認再生の停止とループ再生の折り返しを見る。
+
+        再生ループ (25Hz) から呼ばれる。エンジン側に閾値を持たせると
+        シークのたびに条件が絡むので、判定は UI 側に置いている。
+        """
+        if not self.engine.is_playing or self.timeline.scrubbing:
+            return
+        if self._review_until is not None:
+            if position >= self._review_until - 0.005:
+                self._review_until = None
+                self.engine.pause()
+                self._update_play_button()
+                self._set_status("確認再生を終了しました。")
+            return
+        if not self.loop_var.get():
+            return
+        low, high = self._range()
+        if low is None or high is None or high - low < MIN_CLIP_DURATION:
+            return
+        if position >= high - 0.005:
+            self.engine.seek(low)
 
     def _goto(self, seconds: Optional[float]) -> None:
         if seconds is not None and self.engine.is_loaded:
@@ -1015,6 +1792,62 @@ class SplitApp(_RootWindow):
         current.name = name.strip()
         self._refresh_clip_table(select=index)
 
+    def edit_selected_note(self) -> None:
+        """選択中のクリップにメモ / ラベルを付ける。"""
+        index = self._selected_index
+        if index is None:
+            self._set_status("メモを付ける項目を選択してください。", error=True)
+            return
+        current = self.clips[index]
+        note = simpledialog.askstring(
+            APP_NAME, "メモ / ラベル（例: ここ危ない、景色良い）:",
+            initialvalue=current.note, parent=self)
+        if note is None:
+            return
+        current.note = note.strip()
+        self._refresh_clip_table(select=index)
+        self._set_status("メモを更新しました。" if current.note else "メモを消しました。")
+
+    def rename_all_clips(self) -> None:
+        """一覧の全項目に、テンプレートで名前を付け直す。"""
+        if not len(self.clips):
+            self._set_status("リストが空です。", error=True)
+            return
+        template = simpledialog.askstring(
+            APP_NAME,
+            "一括リネームの書式（{index:02d} などの変数が使えます）:\n"
+            "空欄にすると自動命名へ戻します。",
+            initialvalue=self.name_template_var.get().strip() or DEFAULT_NAME_TEMPLATE,
+            parent=self)
+        if template is None:
+            return
+        template = template.strip()
+        if template:
+            error = template_error(template)
+            if error:
+                self._set_status("一括リネーム: {}".format(error), error=True)
+                return
+        stem = os.path.splitext(os.path.basename(self._naming_path()))[0]
+        if template:
+            changed = self.clips.rename_all(
+                lambda index, clip: render_name(template, stem, index, clip))
+        else:
+            changed = self.clips.rename_all(lambda index, clip: "")
+        self._refresh_clip_table(select=self._selected_index)
+        self._set_status("{} 件の名前を変更しました。".format(changed) if template
+                         else "{} 件を自動命名に戻しました。".format(changed))
+
+    def _on_clip_sort(self, value: str = "") -> None:
+        """一覧の並べ替え (時間順 / 追加順 / 名前順)。"""
+        mode = value or self.clip_sort_var.get()
+        self.clips.sort_by(mode)
+        self.settings["clip_sort"] = mode
+        selected = self._selected_index
+        self._refresh_clip_table()
+        if selected is not None:
+            self._selected_index = None
+        self._set_status("切り出しリストを{}に並べ替えました。".format(mode))
+
     def move_selected_clip(self, delta: int) -> None:
         if self._selected_index is None:
             return
@@ -1040,8 +1873,8 @@ class SplitApp(_RootWindow):
         self._refresh_clip_table()
 
     def sort_clips(self) -> None:
-        self.clips.sort_by_time()
-        self._refresh_clip_table()
+        """いま選ばれている並び順を適用し直す。"""
+        self._on_clip_sort()
 
     def _refresh_clip_table(self, select: Optional[int] = None) -> None:
         self.tree.delete(*self.tree.get_children())
@@ -1049,7 +1882,7 @@ class SplitApp(_RootWindow):
             self.tree.insert(
                 "", "end", iid=str(index - 1),
                 values=(index, clip.start_tc, clip.end_tc, clip.duration_tc,
-                        clip.name or "(自動)"))
+                        clip.name or "(自動)", clip.note))
         self.timeline.set_clips([(c.start, c.end) for c in self.clips])
         self.clip_summary.configure(text="{} 件 ／ 合計 {}".format(
             len(self.clips), format_duration(self.clips.total_duration)))
@@ -1168,16 +2001,42 @@ class SplitApp(_RootWindow):
                         "時間がかかります。\n\n続行しますか？").format(longest)):
                     return
 
-        items = plan_exports(self.source_path, clips, output_dir, settings)
+        template = self.name_template()
+        # 出力名の基準は「実体のファイル」。連結タイムラインではリスト
+        # ファイルが入力なので、そのままだと一時ファイル名が出力名になる。
+        naming = self._naming_path()
+        items = plan_exports(naming, clips, output_dir, settings,
+                             name_template=template, resolver=self._segments_for)
+        crossing = sum(1 for item in items if len(item.segments) > 1)
+
+        # 結合は 2 件以上のときだけ意味がある (1 件なら通常の書き出しと同じ)
+        merge_destination = ""
+        if self.merge_var.get() and len(clips) > 1:
+            merge_destination = plan_merge(naming, clips, output_dir,
+                                           settings, name_template=template)
+
         self.engine.pause()
         self._update_play_button()
 
-        self.exporter = Exporter(self.source_path, items, settings)
+        self._merged_export = bool(merge_destination)
+        self._export_started = time.strftime("%Y-%m-%d %H:%M:%S")
+        self.exporter = Exporter(
+            self.source_paths[0] if self.source_paths else (self.source_path or ""),
+            items, settings, merge_destination=merge_destination)
         self.exporter.start()
         self.progress.set(0)
-        self.progress_var.set("0 / {} 準備中…".format(len(items)))
-        self._set_status("書き出しを開始しました（{} 件・{}）。".format(
-            len(items), settings.describe()))
+        if merge_destination:
+            self.progress_var.set("0 / {} 準備中…".format(len(items) + 1))
+            self._set_status("{} 件のクリップを 1 本に結合して書き出します（{}）。".format(
+                len(items), settings.describe()))
+        else:
+            self.progress_var.set("0 / {} 準備中…".format(len(items)))
+            message = "書き出しを開始しました（{} 件・{}）。".format(
+                len(items), settings.describe())
+            if crossing:
+                message += "うち {} 件はファイルをまたぐため、区間ごとに切り出して連結します。".format(
+                    crossing)
+            self._set_status(message)
         self._update_ui_state()
 
     def cancel_export(self) -> None:
@@ -1201,9 +2060,22 @@ class SplitApp(_RootWindow):
                     payload["index"] + 1, payload["total"], payload["clip"] * 100))
             elif kind == "item":
                 status = payload["status"]
+                name = payload.get("filename", "")
                 if status == "start":
-                    self._set_status("書き出し中: {} ({}/{})".format(
-                        payload["filename"], payload["index"] + 1, payload["total"]))
+                    message = "書き出し中: {} ({}/{})".format(
+                        name, payload["index"] + 1, payload["total"])
+                    if payload.get("parts", 1) > 1:
+                        # ファイルをまたぐ範囲は区間ごとに切り出してから繋ぐ
+                        message += "  ※ {} 区間に分けて処理します".format(
+                            payload["parts"])
+                    self._set_status(message)
+                elif status == "part":
+                    self._set_status("区間を切り出し中: {} ({}/{})".format(
+                        name, payload.get("part", 1), payload.get("parts", 1)))
+                elif status == "merge":
+                    self._set_status("1 本に連結しています: {}".format(name))
+                elif status == "convert":
+                    self._set_status("GIF に変換しています: {}".format(name))
                 elif status == "retry":
                     self._set_status(
                         "{}: ストリームコピーに失敗したため再エンコードで再試行します…".format(
@@ -1214,6 +2086,7 @@ class SplitApp(_RootWindow):
                 self._finish_export(payload["summary"])
 
     def _finish_export(self, summary) -> None:
+        merged, self._merged_export = self._merged_export, False
         self.exporter = None
         self._update_ui_state()
 
@@ -1226,27 +2099,62 @@ class SplitApp(_RootWindow):
         self.progress.set(1.0 if summary.succeeded else 0.0)
         count = len(summary.succeeded)
         self.progress_var.set("完了 {} 件".format(count))
-
-        lines = ["{} 件のファイルを書き出しました。".format(count)]
-        if summary.reencoded:
-            lines.append("")
-            lines.append("※ 次のファイルはストリームコピーできず再エンコードしました:")
-            lines.extend("  ・" + name for name in summary.reencoded[:5])
-        if summary.failed:
-            lines.append("")
-            lines.append("失敗 {} 件:".format(len(summary.failed)))
-            for name, message in summary.failed[:5]:
-                lines.append("  ・{}: {}".format(name, message.splitlines()[0] if message else ""))
+        self._summary_text = self._build_summary(summary, merged)
 
         if summary.failed:
-            messagebox.showerror(APP_NAME, "\n".join(lines))
+            title = "書き出しに失敗があります（成功 {} / 失敗 {}）".format(
+                count, len(summary.failed))
             self._set_status("書き出しが一部失敗しました。", error=True)
-            return
+        elif merged:
+            title = "1 本に結合して書き出しました"
+            self._set_status("結合書き出し完了: {}".format(
+                os.path.basename(summary.succeeded[0]) if summary.succeeded else ""))
+        else:
+            title = "書き出し完了（{} 件）".format(count)
+            self._set_status("書き出し完了: {} 件".format(count))
 
-        self._set_status("書き出し完了: {} 件".format(count))
-        if count and messagebox.askyesno(
-                APP_NAME, "\n".join(lines) + "\n\n保存先フォルダを開きますか？"):
-            self.reveal_output_dir()
+        ExportResultDialog(
+            self, title, self._summary_text, summary.output_dir,
+            on_open=self.reveal_output_dir, failed=bool(summary.failed)).show()
+
+    def _build_summary(self, summary, merged: bool) -> str:
+        """結果ダイアログとログ保存に使うテキストを組み立てる。"""
+        settings = self.export_settings()
+        lines = [
+            "{} v{} 書き出しログ".format(APP_NAME, APP_VERSION),
+            "=" * 52,
+            "開始: {}".format(getattr(self, "_export_started", "-")),
+            "所要: {:.1f} 秒".format(summary.elapsed),
+            "入力: {}".format(self._source_label()),
+        ]
+        if self.playlist is not None and self.playlist.is_multi:
+            for index, part in enumerate(self.playlist.parts, start=1):
+                lines.append("      {}. {}".format(index, part.name))
+        lines += [
+            "出力先: {}".format(summary.output_dir or "-"),
+            "設定: {}".format(settings.describe()),
+            "命名: {}".format(self.name_template()),
+            "方式: {}".format("複数クリップを 1 本に結合" if merged
+                            else "クリップごとに 1 ファイル"),
+            "",
+            "成功 {} 件".format(len(summary.succeeded)),
+        ]
+        for path in summary.succeeded:
+            try:
+                size = os.path.getsize(path) / (1024 * 1024)
+                lines.append("  ・{}  ({:.1f} MB)".format(os.path.basename(path), size))
+            except OSError:
+                lines.append("  ・{}".format(os.path.basename(path)))
+        if summary.reencoded:
+            lines += ["", "再エンコードに切り替えた項目 {} 件".format(
+                len(summary.reencoded))]
+            lines += ["  ・{}".format(name) for name in summary.reencoded]
+        if summary.failed:
+            lines += ["", "失敗 {} 件".format(len(summary.failed))]
+            for name, message in summary.failed:
+                head = (message or "").strip().splitlines()
+                lines.append("  ・{}: {}".format(name, head[0] if head else "原因不明"))
+        return "\n".join(lines) + "\n"
 
     # ==================================================================
     # 描画ループ
@@ -1279,8 +2187,17 @@ class SplitApp(_RootWindow):
             if event is None:
                 break
             if event[0] == "eof":
+                low, high = self._range()
+                if (self.loop_var.get() and self._review_until is None
+                        and low is not None and high is not None
+                        and high - low >= MIN_CLIP_DURATION):
+                    # ループ中に終端へ届いた場合も In 点へ戻す
+                    self.engine.seek(low)
+                    self.engine.play()
+                else:
+                    self._set_status("再生が終端に到達しました。")
+                self._review_until = None
                 self._update_play_button()
-                self._set_status("再生が終端に到達しました。")
             elif event[0] == "catchup":
                 self._set_status(
                     "映像が {:.0f}ms 遅れたため音声位置へ同期し直しました。"
@@ -1291,8 +2208,10 @@ class SplitApp(_RootWindow):
             self.position_var.set(format_timecode(position))
             if not self.timeline.scrubbing:
                 self.timeline.set_position(position)
+            self._check_playback_range(position)
 
         self._poll_analyzer()
+        self._poll_waveform()
         self._poll_exporter()
         self._update_fps_readout()
 
@@ -1335,6 +2254,45 @@ class SplitApp(_RootWindow):
             self._fps_window = now
             self._shown_frames = 0
 
+    def _on_waveform_toggle(self) -> None:
+        """波形レーンの表示切り替え (設定にも保存する)。"""
+        visible = bool(self.show_wave_var.get())
+        self.timeline.set_waveform_visible(visible)
+        self.settings["show_waveform"] = visible
+        if visible:
+            if self.engine.is_loaded and not self._wave_ready:
+                self._start_waveform()
+            self._set_status("音声波形: ON")
+        else:
+            self.waveform.cancel()
+            self._set_status("音声波形: OFF")
+
+    def _start_waveform(self) -> None:
+        """波形の解析を始める。
+
+        キャッシュ済みならスレッドを起こさずその場で反映する。表示が
+        OFF のときは解析自体を行わない (無駄に ffmpeg を起こさない)。
+        """
+        self._wave_ready = False
+        if not self.show_wave_var.get() or not self.source_path:
+            return
+        cached = self.waveform.start(self.source_path, self.engine.duration)
+        if cached is not None:
+            self.timeline.set_waveform(cached)
+            self._wave_ready = True
+
+    def _poll_waveform(self) -> None:
+        """波形スレッドからの途中経過と完成品をタイムラインへ流す。"""
+        while True:
+            event = self.waveform.poll_event()
+            if event is None:
+                return
+            kind, payload = event
+            self.timeline.set_waveform(payload)
+            if kind == "waveform_done":
+                self._wave_ready = payload is not None
+                self._update_analysis_label(done=True)
+
     def _poll_analyzer(self) -> None:
         """解析スレッドからの結果をタイムラインへ反映する。"""
         while True:
@@ -1359,6 +2317,8 @@ class SplitApp(_RootWindow):
         count = getattr(self, "_thumbnail_count", 0)
         if count:
             parts.append("サムネ {}".format(count))
+        if self._wave_ready:
+            parts.append("波形")
         if not parts:
             self.analysis_var.set("解析中…")
         else:
@@ -1378,12 +2338,15 @@ class SplitApp(_RootWindow):
         try:
             if (self._photo is None or self._image_item is None
                     or self._photo_size != image.size):
-                self._photo = ImageTk.PhotoImage(image)  # GC 防止に参照を保持
+                # master を明示する (既定ルート任せだと別ウィンドウと取り違える)
+                self._photo = ImageTk.PhotoImage(image, master=self.canvas)
                 self._photo_size = image.size
                 self.canvas.delete("all")
                 center_x, center_y = self._canvas_center
                 self._image_item = self.canvas.create_image(
                     center_x, center_y, image=self._photo, anchor="center")
+                # delete("all") で消えた枠を描き直す (画像より前面に置く)
+                self._sync_crop_overlay()
             else:
                 self._photo.paste(image)
         except Exception:
@@ -1405,12 +2368,12 @@ class SplitApp(_RootWindow):
             headline, tint = "動画ファイルを開いてください", color("text_dim")
 
         self.canvas.create_text(
-            width // 2, height // 2 - 14, text=headline,
-            fill=tint, font=(UI_FAMILY, 16))
+            width // 2, height // 2 - 15, text=headline,
+            fill=tint, font=(UI_FAMILY, 17, "bold"))
         self.canvas.create_text(
-            width // 2, height // 2 + 16,
+            width // 2, height // 2 + 17,
             text="対応形式: MP4 / MOV / AVI / MKV / WebM",
-            fill=color("border"), font=(UI_FAMILY, 12))
+            fill=color("keyframe"), font=(UI_FAMILY, 12))
 
     def _on_canvas_resize(self, _event=None) -> None:
         if self._resize_job is not None:
@@ -1433,7 +2396,8 @@ class SplitApp(_RootWindow):
         self.engine.set_display_size(width, height)
         if self.engine.is_loaded:
             if not self.engine.is_playing:
-                self.engine.seek(self.engine.position)  # 新しいサイズで描き直す
+                self.engine.refresh_frame()   # 新しいサイズで描き直す
+            self._sync_crop_overlay()
         else:
             self._draw_placeholder()
 
@@ -1475,9 +2439,15 @@ class SplitApp(_RootWindow):
         audio_state = "normal" if self.engine.has_audio else "disabled"
         self.mute_button.configure(state=audio_state)
         self.volume_slider.configure(state=audio_state)
-        for widget in (self.set_in_button, self.set_out_button):
+        for widget in (self.set_in_button, self.set_out_button,
+                       self.crop_button, self.crop_clear_button,
+                       self.preroll_button, self.postroll_button):
             widget.configure(state=state)
+        self.loop_switch.configure(state="normal" if loaded else "disabled")
         self.add_clip_button.configure(state=state)
+        # 結合はリストを使う複数一括モードでのみ意味がある
+        self.merge_check.configure(
+            state="normal" if (batch and not exporting) else "disabled")
 
         self._set_clip_panel_visible(batch)
 
@@ -1520,9 +2490,14 @@ class SplitApp(_RootWindow):
             "← / →          1 フレーム移動\n"
             "Shift + ← / →  5 秒移動\n"
             "Home / End     先頭 / 末尾へ\n"
+            "L              In-Out のループ再生\n"
             "Delete         選択中のクリップを削除\n"
-            "Ctrl(⌘) + O    動画を開く\n"
-            "Ctrl(⌘) + E    書き出し\n"
+            "クリック        再生 / 一時停止（クロップ指定中はドラッグで範囲選択）\n"
+            "Ctrl(⌘) + O          動画を開く\n"
+            "Ctrl(⌘) + Shift + O  フォルダを開く（連続タイムライン）\n"
+            "Ctrl(⌘) + S          プロジェクトを保存\n"
+            "Ctrl(⌘) + Shift + S  名前を付けて保存\n"
+            "Ctrl(⌘) + E          書き出し\n"
             "Esc            書き出しを中止"))
 
     def show_about(self) -> None:
@@ -1556,6 +2531,12 @@ class SplitApp(_RootWindow):
             "video_preset": self.preset_var.get(),
             "theme": self.theme_var.get(),
             "show_fps": bool(self.show_fps_var.get()),
+            "show_waveform": bool(self.show_wave_var.get()),
+            "name_template": self.name_template_var.get().strip()
+                             or DEFAULT_NAME_TEMPLATE,
+            "merge_clips": bool(self.merge_var.get()),
+            "loop": bool(self.loop_var.get()),
+            "clip_sort": self.clip_sort_var.get(),
         })
         save_settings(self.settings)
 
@@ -1574,5 +2555,8 @@ class SplitApp(_RootWindow):
         self._frame_job = self._state_job = None
 
         self.analyzer.cancel()
+        self.waveform.cancel()
         self.engine.close()
+        if self.playlist is not None:
+            self.playlist.close()    # 連結用の一時ファイルを消す
         self.destroy()

@@ -5,6 +5,7 @@
 * フィルムストリップ (背景のサムネイル帯)
 * In / Out 区間 (範囲外をディザで暗くして示す)
 * 登録済みクリップ
+* 音声波形 (表示 ON のときだけ帯の下に 1 レーン増える)
 * キーフレーム位置 (無劣化カットが可能な位置)
 
 CTkSlider では表現できないため tk.Canvas で自前描画している。
@@ -17,20 +18,30 @@ from __future__ import annotations
 import tkinter as tk
 from typing import Callable, List, Optional, Sequence, Tuple
 
+import numpy as np
 from PIL import ImageTk
 
 from ..analysis import compose_filmstrip
 from ..timecode import format_timecode
-from .theme import MONO_FAMILY, color
+from .theme import MONO_FAMILY, UI_FAMILY, color
 
-_TICK_STEPS = (0.1, 0.25, 0.5, 1, 2, 5, 10, 15, 30, 60, 120, 300, 600, 900, 1800, 3600)
+# 目盛りの間隔 (秒)。ラベルは秒までしか出さないので、1 秒未満の刻みは
+# 同じ文字列が並んでしまう。短い動画でも 1 秒刻みから始める。
+_TICK_STEPS = (1, 2, 5, 10, 15, 30, 60, 120, 300, 600, 900, 1800, 3600)
 
 # キーフレームが密集しすぎたときに間引く最小間隔 (px)
 _MIN_KEYFRAME_GAP = 3
 
 
 class Timeline(tk.Canvas):
-    HEIGHT = 72
+    """帯の縦位置は上から順に ribbon / track / (waveform) / keyframe / ruler。
+
+    波形レーンは表示 ON のときだけ挿入される。その下の要素はまとめて
+    ずれるので、位置は _relayout() でインスタンス側に置き直している
+    (クラス定数は「波形 OFF のときの値」として残す)。
+    """
+
+    BASE_HEIGHT = 72
     PAD = 14
     RIBBON_TOP = 4
     RIBBON_BOTTOM = 14
@@ -38,6 +49,10 @@ class Timeline(tk.Canvas):
     TRACK_BOTTOM = 50
     KEYFRAME_TOP = 50
     KEYFRAME_BOTTOM = 55
+
+    # 波形レーン
+    WAVE_GAP = 3            # 帯との隙間
+    WAVE_HEIGHT = 30
 
     def __init__(
         self,
@@ -49,7 +64,7 @@ class Timeline(tk.Canvas):
     ) -> None:
         super().__init__(
             master,
-            height=self.HEIGHT,
+            height=self.BASE_HEIGHT,
             bg=color("panel"),
             highlightthickness=0,
             bd=0,
@@ -72,6 +87,14 @@ class Timeline(tk.Canvas):
         self._thumbnails: List = []
         self._strip_photo = None
         self._strip_key: Optional[Tuple[int, int, int]] = None
+
+        # ファイルの切れ目 (フォルダ読み込みで複数本を連結したとき)
+        self._boundaries: List[float] = []
+
+        # 音声波形 (waveform.Waveform。未解析なら None)
+        self._waveform = None
+        self._wave_visible = False
+        self._relayout()
 
         self.bind("<Configure>", lambda _event: self.redraw())
         self.bind("<Button-1>", self._on_press)
@@ -107,11 +130,36 @@ class Timeline(tk.Canvas):
         self._strip_key = None  # 再合成させる
         self.redraw()
 
+    def set_boundaries(self, values: Sequence[float]) -> None:
+        """連結したファイルの切れ目を示す位置。"""
+        self._boundaries = [float(v) for v in values]
+        self.redraw()
+
+    def set_waveform(self, wave) -> None:
+        """波形データを差し替える (解析中の途中経過もここへ流れてくる)。"""
+        self._waveform = wave
+        if self._wave_visible:
+            self.redraw()
+
+    def set_waveform_visible(self, visible: bool) -> None:
+        """波形レーンの表示切り替え。高さもここで変わる。"""
+        visible = bool(visible)
+        if visible == self._wave_visible:
+            return
+        self._wave_visible = visible
+        self._relayout()
+        self.redraw()
+
+    @property
+    def waveform_visible(self) -> bool:
+        return self._wave_visible
+
     def clear_media(self) -> None:
         self._thumbnails = []
         self._keyframes = []
         self._strip_photo = None
         self._strip_key = None
+        self._waveform = None
         self.redraw()
 
     @property
@@ -122,6 +170,30 @@ class Timeline(tk.Canvas):
         """テーマ変更後に呼ぶ。"""
         self.configure(bg=color("panel"))
         self.redraw()
+
+    # ------------------------------------------------------------------
+    # レイアウト
+    # ------------------------------------------------------------------
+    def _relayout(self) -> None:
+        """波形レーンの有無に応じて各段の縦位置を決め直す。
+
+        クラス定数と同じ名前でインスタンス側に置くので、描画メソッドは
+        波形の有無を気にせず self.KEYFRAME_TOP などを見ればよい。
+        """
+        if self._wave_visible:
+            lane = self.WAVE_GAP + self.WAVE_HEIGHT
+            self.WAVE_TOP = Timeline.TRACK_BOTTOM + self.WAVE_GAP
+            self.WAVE_BOTTOM = self.WAVE_TOP + self.WAVE_HEIGHT
+        else:
+            lane = 0
+            self.WAVE_TOP = self.WAVE_BOTTOM = Timeline.TRACK_BOTTOM
+        self.KEYFRAME_TOP = Timeline.KEYFRAME_TOP + lane
+        self.KEYFRAME_BOTTOM = Timeline.KEYFRAME_BOTTOM + lane
+        height = self.BASE_HEIGHT + lane
+        try:
+            self.configure(height=height)
+        except tk.TclError:
+            pass
 
     # ------------------------------------------------------------------
     # 座標変換
@@ -144,6 +216,23 @@ class Timeline(tk.Canvas):
     # ------------------------------------------------------------------
     # 描画
     # ------------------------------------------------------------------
+    def _rounded_bar(self, x0: float, y0: float, x1: float, y1: float,
+                     radius: float, fill: str) -> None:
+        """角丸の横長バーを描く。
+
+        tk.Canvas に角丸矩形は無いので、両端の円と中央の矩形で合成する。
+        """
+        if x1 - x0 < 1:
+            x1 = x0 + 1
+        radius = max(0.0, min(radius, (y1 - y0) / 2.0, (x1 - x0) / 2.0))
+        if radius <= 0:
+            self.create_rectangle(x0, y0, x1, y1, fill=fill, outline="")
+            return
+        diameter = radius * 2
+        self.create_oval(x0, y0, x0 + diameter, y1, fill=fill, outline="")
+        self.create_oval(x1 - diameter, y0, x1, y1, fill=fill, outline="")
+        self.create_rectangle(x0 + radius, y0, x1 - radius, y1, fill=fill, outline="")
+
     def redraw(self) -> None:
         self.delete("all")
         self._playhead_items = []
@@ -161,7 +250,15 @@ class Timeline(tk.Canvas):
         )
         has_strip = self._draw_filmstrip(right)
         self._draw_range(right, has_strip)
+        self._draw_boundaries()
         self._draw_keyframes(right)
+        if self._wave_visible:
+            self._draw_waveform(right)
+        # 帯の輪郭。控えめなスモーキーグレーで「板」として締める。
+        self.create_rectangle(
+            self.PAD, self.TRACK_TOP, right, self.TRACK_BOTTOM,
+            fill="", outline=color("border"),
+        )
         self._draw_ruler(right)
 
         for value, key in ((self._in, "in"), (self._out, "out")):
@@ -171,12 +268,13 @@ class Timeline(tk.Canvas):
         self._draw_playhead()
 
     def _draw_clips(self) -> None:
+        """登録済みクリップを角丸のピルとして帯の上に並べる。"""
+        tint = color("clip")
+        height = self.RIBBON_BOTTOM - self.RIBBON_TOP
         for start, end in self._clips:
             x0, x1 = self._x_for(start), self._x_for(end)
-            self.create_rectangle(
-                x0, self.RIBBON_TOP, max(x1, x0 + 2), self.RIBBON_BOTTOM,
-                fill=color("clip"), outline="",
-            )
+            self._rounded_bar(x0, self.RIBBON_TOP, max(x1, x0 + 3),
+                              self.RIBBON_BOTTOM, height / 2.0, tint)
 
     def _draw_filmstrip(self, right: float) -> bool:
         """サムネイル帯を描く。描けたら True。"""
@@ -193,7 +291,9 @@ class Timeline(tk.Canvas):
             if strip is None:
                 return False
             try:
-                self._strip_photo = ImageTk.PhotoImage(strip)
+                # master を明示しないと既定のルートに作られる。ダイアログなど
+                # 別の Tk インタプリタがあると「存在しない画像」になってしまう。
+                self._strip_photo = ImageTk.PhotoImage(strip, master=self)
             except Exception:
                 self._strip_photo = None
                 return False
@@ -215,23 +315,109 @@ class Timeline(tk.Canvas):
             return
         x0, x1 = self._x_for(low), self._x_for(high)
 
+        # 選択中の範囲はアクセントカラーで囲んで「いま切り出す区間」を示す。
+        tint = color("accent")
         if has_strip:
             shade = color("bg")
             for left, rightmost in ((self.PAD, x0), (x1, right)):
                 if rightmost > left:
                     self.create_rectangle(
                         left, self.TRACK_TOP, rightmost, self.TRACK_BOTTOM,
-                        fill=shade, outline="", stipple="gray50",
+                        fill=shade, outline="", stipple="gray75",
                     )
-            self.create_rectangle(
-                x0, self.TRACK_TOP, x1, self.TRACK_BOTTOM,
-                outline=color("in"), width=1,
-            )
         else:
             self.create_rectangle(
                 x0, self.TRACK_TOP, x1, self.TRACK_BOTTOM,
                 fill=color("range"), outline="",
             )
+        self.create_rectangle(
+            x0, self.TRACK_TOP, x1, self.TRACK_BOTTOM,
+            outline=tint, width=2,
+        )
+
+    def _draw_boundaries(self) -> None:
+        """連結したファイルの継ぎ目を破線で示す。
+
+        1 本に見えていても元は別ファイルなので、どこで切り替わるかが
+        分かるようにしておく (無劣化カットの可否にも効いてくる)。
+        """
+        if not self._boundaries or self._duration <= 0:
+            return
+        tint = color("playhead")
+        for seconds in self._boundaries:
+            x = self._x_for(seconds)
+            self.create_line(x, self.TRACK_TOP, x, self.TRACK_BOTTOM,
+                             fill=tint, width=1, dash=(3, 3))
+
+    def _draw_waveform(self, right: float) -> None:
+        """音声波形レーンを描く。
+
+        1 ピクセル 1 列まで間引いたピークを、In/Out の内 (アクセント色) と
+        外 (淡色) の 2 本のポリゴンにまとめて描く。縦線を 1000 本並べると
+        リサイズのたびに Canvas のアイテム数が跳ね上がって重くなるため。
+        """
+        top, bottom = self.WAVE_TOP, self.WAVE_BOTTOM
+        self.create_rectangle(self.PAD, top, right, bottom,
+                              fill=color("wave_bg"), outline=color("border"))
+
+        wave = self._waveform
+        width = int(right - self.PAD)
+        if wave is None or width <= 2:
+            self.create_text(
+                (self.PAD + right) / 2.0, (top + bottom) / 2.0,
+                text="音声波形なし" if self._duration > 0 else "",
+                fill=color("text_dim"), font=(UI_FAMILY, 9))
+            return
+
+        buckets = wave.buckets
+        filled = max(0, min(int(wave.filled), buckets))
+        if buckets <= 0 or filled <= 0:
+            return
+
+        # 解析が終わっている範囲だけ描く (長尺動画では左から順に伸びていく)
+        columns = max(1, int(round(width * filled / float(buckets))))
+        edges = (np.arange(columns + 1, dtype=np.int64) * filled) // columns
+        # indices が増えない区間では reduceat が要素をそのまま返すので、
+        # 拡大時 (列数 > バケット数) も同じ式で扱える。
+        values = np.maximum.reduceat(wave.peaks[:filled], edges[:columns])
+
+        center = (top + bottom) / 2.0
+        half = max(1.0, (bottom - top) / 2.0 - 1.5)
+        # 録音レベルが低い素材でもレーンを使い切れるよう正規化する
+        values = values * wave.display_scale()
+        # 無音でも芯が 1px 残るようにして「レーンが空」と区別する
+        heights = np.maximum(np.clip(values, 0.0, 1.0) * half, 0.6)
+        xs = self.PAD + np.arange(columns, dtype=np.float64)
+
+        low, high = None, None
+        if self._in is not None and self._out is not None:
+            low, high = min(self._in, self._out), max(self._in, self._out)
+        if low is None or high <= low:
+            self._wave_polygon(xs, heights, center, color("wave"), 0, columns)
+            return
+
+        # In/Out の境界を列番号に直して 3 区間に割る
+        start = int(np.clip(round(self._x_for(low) - self.PAD), 0, columns))
+        stop = int(np.clip(round(self._x_for(high) - self.PAD), 0, columns))
+        dim = color("wave")
+        self._wave_polygon(xs, heights, center, dim, 0, start)
+        self._wave_polygon(xs, heights, center, color("wave_active"), start, stop)
+        self._wave_polygon(xs, heights, center, dim, stop, columns)
+
+    def _wave_polygon(self, xs, heights, center: float, tint: str,
+                      start: int, stop: int) -> None:
+        """波形の一区間を 1 個のポリゴンとして描く。"""
+        if stop - start < 1:
+            return
+        points: List[float] = []
+        for index in range(start, stop):
+            points.append(float(xs[index]))
+            points.append(center - float(heights[index]))
+        for index in range(stop - 1, start - 1, -1):
+            points.append(float(xs[index]))
+            points.append(center + float(heights[index]))
+        if len(points) >= 6:
+            self.create_polygon(points, fill=tint, outline="")
 
     def _draw_keyframes(self, right: float) -> None:
         """キーフレーム位置を細い目盛りで示す。
@@ -256,7 +442,7 @@ class Timeline(tk.Canvas):
             self.create_text(
                 self.PAD, self.TRACK_BOTTOM + 14, anchor="w",
                 text="動画が読み込まれていません",
-                fill=color("text_dim"), font=(MONO_FAMILY, 10),
+                fill=color("text_dim"), font=(UI_FAMILY, 10),
             )
             return
 
@@ -284,21 +470,26 @@ class Timeline(tk.Canvas):
             tick += step
 
     def _draw_marker(self, seconds: float, tint: str) -> None:
+        """In / Out のトリムハンドル。
+
+        細い縦線に、帯の上端をまたぐ角丸のつまみを重ねる
+        (三角形の旗より編集ツールらしく、掴む場所も分かりやすい)。
+        """
         x = self._x_for(seconds)
-        self.create_line(x, self.TRACK_TOP - 4, x, self.TRACK_BOTTOM + 4, fill=tint, width=2)
-        self.create_polygon(
-            x - 5, self.TRACK_TOP - 4, x + 5, self.TRACK_TOP - 4, x, self.TRACK_TOP + 3,
-            fill=tint, outline="",
-        )
+        self.create_line(x, self.TRACK_TOP - 3, x, self.TRACK_BOTTOM + 3,
+                         fill=tint, width=2)
+        self._rounded_bar(x - 5, self.TRACK_TOP - 3, x + 5, self.TRACK_TOP + 5,
+                          4, tint)
 
     def _draw_playhead(self) -> None:
+        """再生ヘッド。縦線と、上端の丸いつまみ。"""
         x = self._x_for(self._position)
         tint = color("playhead")
         line = self.create_line(
             x, self.RIBBON_TOP - 2, x, self.TRACK_BOTTOM + 6, fill=tint, width=2,
         )
-        head = self.create_polygon(
-            x - 6, self.RIBBON_TOP - 6, x + 6, self.RIBBON_TOP - 6, x, self.RIBBON_TOP + 2,
+        head = self.create_oval(
+            x - 5, self.RIBBON_TOP - 6, x + 5, self.RIBBON_TOP + 4,
             fill=tint, outline="",
         )
         self._playhead_items = [line, head]
@@ -312,10 +503,7 @@ class Timeline(tk.Canvas):
         line, head = self._playhead_items
         try:
             self.coords(line, x, self.RIBBON_TOP - 2, x, self.TRACK_BOTTOM + 6)
-            self.coords(
-                head,
-                x - 6, self.RIBBON_TOP - 6, x + 6, self.RIBBON_TOP - 6, x, self.RIBBON_TOP + 2,
-            )
+            self.coords(head, x - 5, self.RIBBON_TOP - 6, x + 5, self.RIBBON_TOP + 4)
         except tk.TclError:
             self.redraw()
 

@@ -11,6 +11,10 @@ miniaudio の PlaybackDevice へ流し込む。
   同じ構造にできる
 * 一時ファイルの後始末が不要で、パッケージ化後も挙動が変わらない
 
+シーク・一時停止・ミュートでは、出力波形が垂直に切り替わらないように
+数ミリ秒のフェードを必ず挟む (ポップノイズ対策)。詳細は _shape() と
+_declick_tail() のコメントを参照。
+
 miniaudio が入っていない場合や音声トラックが無い場合は available が False に
 なるだけで、映像のプレビューには影響しない。
 """
@@ -43,6 +47,18 @@ QUEUE_CHUNKS = 64                    # 先読みするチャンク数
 
 # 受け付けるサンプリングレートの範囲 (これを外れた値は既定値に落とす)
 MIN_RATE, MAX_RATE = 8000, 192000
+
+# ポップノイズ対策 --------------------------------------------------------
+# 音の出し始め / 止め際にかけるフェードの長さ。5ms を切ると「プツッ」が
+# 残り、20ms を超えると頭切れとして知覚されるため、その中間に取る。
+FADE_MSEC = 8
+# フェードアウトを鳴らし切ってからデバイスを止めるまでの待ち時間。
+# 出力バッファ (BUFFER_MSEC) が掃けるまで待たないと、せっかくの
+# フェードが再生される前に切られてしまう。
+FADE_TAIL_SEC = (BUFFER_MSEC + FADE_MSEC) / 1000.0 + 0.02
+# これ以下の移動ではストリームを張り直さない。同じ位置への seek()
+# (ウィンドウのリサイズやテーマ変更で起きる) で音を途切れさせないため。
+SEEK_EPSILON = 0.02
 
 
 class AudioTrack:
@@ -86,6 +102,15 @@ class AudioTrack:
         self._volume = 1.0
         self._muted = False
         self._lock = threading.RLock()
+
+        # --- フェード (ポップノイズ対策) ---
+        # 出力ゲインは常にこの _level を経由して掛ける。目標値へ一気に
+        # 飛ばさず _fade_frames かけて近づけるので、再生開始・停止・
+        # ミュート・音量変更のどれでも波形が不連続にならない。
+        self._level = 0.0
+        self._fade_frames = 1
+        self._last_frame = None       # 直前に出力した 1 フレーム (declick 用)
+        self._stop_timer: Optional[threading.Timer] = None
 
     # ------------------------------------------------------------------
     # 準備 / 破棄
@@ -137,6 +162,8 @@ class AudioTrack:
         self.sample_rate = rate
         self.channels = channels
         self.frame_bytes = channels * SAMPLE_WIDTH
+        self._fade_frames = max(1, int(rate * FADE_MSEC / 1000.0))
+        self._last_frame = np.zeros(channels, dtype=np.float32)
 
     def _format_candidates(self):
         """デバイスを開くときに試す (レート, チャンネル数) の順序。"""
@@ -152,6 +179,7 @@ class AudioTrack:
     def close(self) -> None:
         with self._lock:
             self._playing = False
+            self._cancel_stop_timer()
             self._stop_device()
             self._stop_stream()
             if self._device is not None:
@@ -212,6 +240,7 @@ class AudioTrack:
         if not self.available:
             return
         with self._lock:
+            self._cancel_stop_timer()   # フェードアウト待ちなら取り消す
             # ffmpeg の出力形式をデバイスに合わせるため、先に確定させる
             if not self.ensure_device():
                 return
@@ -226,32 +255,55 @@ class AudioTrack:
             self._start_device()
 
     def pause(self) -> None:
-        """一時停止。ffmpeg は残したままにして再開を速くする。"""
+        """一時停止。
+
+        デバイスをその場で止めると波形が途中で切れて「ブツッ」と鳴るため、
+        _playing を倒してコールバック側にフェードアウトさせ、それが
+        鳴り終わってからデバイスを止める。
+
+        フェード中もデバイスはデータを消費し続けるので、止めた時点の
+        「渡したフレーム数」は耳に届いた位置より進んでいる。再開時に
+        そのまま続けると映像と 100ms 前後ずれるので、止める前の可聴位置を
+        覚えておき、再開時はそこから鳴らし直す。
+        """
         with self._lock:
+            audible = self.position     # フェードを始める前に控える
             self._playing = False
-            self._stop_device()
+            if audible is not None:
+                self._pending_seek = max(0.0, audible)
+            self._schedule_stop()
 
     def seek(self, seconds: float) -> None:
         """再生位置を移動する。
 
         停止中は位置を覚えておくだけで ffmpeg は起動しない
         (タイムラインのドラッグ中に何度も呼ばれても負荷が増えない)。
+
+        再生中は出力デバイスを止めずに、溜まっている PCM だけを捨てて
+        ffmpeg を張り直す。デバイスを止め直すとその瞬間に波形が切れて
+        ポップノイズになるためで、捨てた直後の空白はコールバック側が
+        直前の値から 0 へ落として埋める (= 数ミリ秒のフェードアウト)。
+        新しい位置の音は 0 から立ち上がる (フェードイン)。
         """
         if not self.available:
             return
         with self._lock:
             seconds = max(0.0, float(seconds))
-            was_playing = self._playing
-            self._stop_device()
-            self._stop_stream()
-            self._segment_start = seconds
-            self._delivered = 0
-            self._clock_anchor = None
-            if was_playing:
+            if self._playing:
+                current = self.position
+                if current is not None and abs(current - seconds) <= SEEK_EPSILON:
+                    # ほぼ同じ位置。張り直しても音が途切れるだけで意味がない
+                    return
+                self._cancel_stop_timer()
+                # _start_stream がバッファ破棄と位置の付け替えまで行う
                 self._start_stream(seconds)
-                self._playing = True
                 self._start_device()
             else:
+                self._stop_device()
+                self._stop_stream()
+                self._segment_start = seconds
+                self._delivered = 0
+                self._clock_anchor = None
                 self._pending_seek = seconds
 
     # ------------------------------------------------------------------
@@ -266,7 +318,9 @@ class AudioTrack:
 
         cmd = [
             ffmpeg, "-hide_banner", "-loglevel", "error", "-nostdin",
-            "-ss", "{:.3f}".format(max(0.0, start)), "-i", self._path,
+            "-ss", "{:.3f}".format(max(0.0, start)),
+        ] + ffmpeg_tools.input_args(self._path) + [
+            "-i", self._path,
             "-vn", "-sn", "-dn",
             "-f", "s16le", "-acodec", "pcm_s16le",
             "-ar", str(self.sample_rate), "-ac", str(self.channels),
@@ -286,6 +340,8 @@ class AudioTrack:
         self._clock_anchor = None
         self._residue = b""
         self._drain_queue()
+        # 新しい位置の音は無音から立ち上げる (頭のプツッを防ぐ)
+        self._level = 0.0
         self._reader_stop = threading.Event()
         self._reader = threading.Thread(
             target=self._read_loop, args=(self._proc, self._reader_stop),
@@ -422,18 +478,38 @@ class AudioTrack:
                 pass
         self._device_running = False
 
+    def _schedule_stop(self) -> None:
+        """フェードアウトが鳴り終わってから出力デバイスを止める。"""
+        self._cancel_stop_timer()
+        if not self._device_running:
+            return
+        timer = threading.Timer(FADE_TAIL_SEC, self._stop_after_fade)
+        timer.daemon = True
+        self._stop_timer = timer
+        timer.start()
+
+    def _stop_after_fade(self) -> None:
+        with self._lock:
+            self._stop_timer = None
+            if not self._playing:   # この間に再開されていたら止めない
+                self._stop_device()
+
+    def _cancel_stop_timer(self) -> None:
+        timer, self._stop_timer = self._stop_timer, None
+        if timer is not None:
+            timer.cancel()
+
     def _stream_generator(self):
         """miniaudio のコールバック用ジェネレータ。
 
         required_frames を受け取り、そのフレーム数ぶんの PCM を返す。
-        データが足りないときは無音で埋めて途切れを防ぐ。
+        データが足りないときは直前の波形から滑らかに 0 へ落として埋め、
+        シーク中でも途切れ音が出ないようにする。
         """
         required_frames = yield b""
         while True:
-            want = int(required_frames) * self.frame_bytes
-            data = self._take(want)
-            if self._muted or self._volume != 1.0:
-                data = self._apply_gain(data)
+            want = max(0, int(required_frames)) * self.frame_bytes
+            data = self._shape(self._take(want))
             self._delivered += len(data) // self.frame_bytes
             # 渡した時点ではまだ鳴っていないので、バッファぶん戻した位置を
             # 基準点として記録する (以降は実時間で補間される)
@@ -445,7 +521,7 @@ class AudioTrack:
             required_frames = yield data
 
     def _take(self, want: int) -> bytes:
-        """再生に必要なバイト数を取り出す (不足分は無音で埋める)。"""
+        """再生に必要なバイト数を取り出す (不足分はフェードアウトで埋める)。"""
         buf = self._residue
         while len(buf) < want:
             try:
@@ -453,23 +529,84 @@ class AudioTrack:
             except queue.Empty:
                 break
         if len(buf) < want:
-            # データが間に合わなかった。無音で埋めてデバイスを止めない
-            # (ここで短いデータを返すと miniaudio 側が停止してしまう)。
+            # データが間に合わなかった。短いデータを返すと miniaudio 側が
+            # 止まってしまうので、必ず要求ぶんを埋めて返す。
             self.underruns += 1
-            buf += b"\x00" * (want - len(buf))
+            buf += self._declick_tail(want - len(buf))
         self._residue = buf[want:]
         return buf[:want]
 
-    def _apply_gain(self, data: bytes) -> bytes:
-        if self._muted:
-            return b"\x00" * len(data)
+    def _declick_tail(self, nbytes: int) -> bytes:
+        """データが届かなかった区間を埋める PCM を作る。
+
+        無音 (0) を貼ると波形がそこで垂直に落ちて「ブツッ」と鳴る。
+        直前に出力したサンプル値から数ミリ秒かけて 0 まで降ろし、
+        残りを無音にすることで、シーク直後の空白が滑らかな
+        フェードアウトとして聞こえるようにする。
+        """
+        frames = max(0, nbytes // self.frame_bytes)
+        if frames <= 0:
+            return b""
+        last = self._last_frame
+        if last is None or not last.any():
+            return b"\x00" * nbytes        # すでに無音なので段差は無い
+        ramp = min(frames, self._fade_frames)
+        block = np.zeros((frames, self.channels), dtype=np.float32)
+        curve = np.linspace(1.0, 0.0, ramp, endpoint=False, dtype=np.float32)
+        block[:ramp] = last[None, :] * curve[:, None]
+        self._last_frame = np.zeros(self.channels, dtype=np.float32)
+        return block.astype("<i2").tobytes()
+
+    def _target_level(self) -> float:
+        """いま目指すべき出力ゲイン。
+
+        ミュート中と停止要求中は 0。ここを目標にコールバックがランプを
+        作るので、どの操作でも必ずフェードが挟まる。
+        """
+        if self._muted or not self._playing:
+            return 0.0
+        return self._volume
+
+    def _shape(self, data: bytes) -> bytes:
+        """音量・ミュート・フェードをまとめて適用する。"""
+        goal = self._target_level()
+        if goal == 1.0 and self._level == 1.0:
+            # 通常再生中は変換を挟まない (最短経路)
+            self._remember_tail(data)
+            return data
         try:
             samples = np.frombuffer(data, dtype="<i2").astype(np.float32)
-            samples *= self._volume
-            np.clip(samples, -32768, 32767, out=samples)
-            return samples.astype("<i2").tobytes()
         except ValueError:
             return data
+        frames = samples.shape[0] // self.channels
+        if frames <= 0:
+            return data
+        samples = samples.reshape(frames, self.channels)
+        samples *= self._envelope(frames, goal)[:, None]
+        np.clip(samples, -32768.0, 32767.0, out=samples)
+        self._last_frame = samples[-1].copy()
+        return samples.astype("<i2").tobytes()
+
+    def _envelope(self, frames: int, goal: float) -> "np.ndarray":
+        """現在のゲインから goal へ向かうランプ (長さ frames) を返す。
+
+        変化量に関わらず _fade_frames かけて到達させるので、音量スライダーを
+        動かしている間もジッパーノイズにならない。
+        """
+        start = self._level
+        if start == goal:
+            return np.full(frames, goal, dtype=np.float32)
+        progress = np.minimum(
+            np.arange(1, frames + 1, dtype=np.float32) / self._fade_frames, 1.0)
+        ramp = start + (goal - start) * progress
+        self._level = float(ramp[-1])
+        return ramp
+
+    def _remember_tail(self, data: bytes) -> None:
+        """declick 用に、最後に出力した 1 フレームを控えておく。"""
+        if len(data) >= self.frame_bytes:
+            self._last_frame = np.frombuffer(
+                data[-self.frame_bytes:], dtype="<i2").astype(np.float32)
 
 
 def audio_backend_name() -> str:

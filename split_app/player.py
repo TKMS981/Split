@@ -121,10 +121,16 @@ class PlaybackEngine:
     # ------------------------------------------------------------------
     # 読み込み / 破棄
     # ------------------------------------------------------------------
-    def load(self, path: str) -> Optional[VideoInfo]:
-        """動画を開く。失敗時は VideoOpenError を送出する。"""
+    def load(self, path: str,
+             info: Optional[VideoInfo] = None) -> Optional[VideoInfo]:
+        """動画を開く。失敗時は VideoOpenError を送出する。
+
+        info を渡すと ffprobe を省略する (連結プレイリストのように、
+        呼び出し側でしか正しい尺が分からない場合に使う)。
+        """
         self.close()
-        source, info = open_video(path, display_width=self._display_size[0])
+        source, info = open_video(path, display_width=self._display_size[0],
+                                  info=info)
         self._source = source
         self.info = info
         self._position = 0.0
@@ -227,8 +233,10 @@ class PlaybackEngine:
         self._display_size = (width, height)
         source = self._source
         if source is not None and source.update_proxy_size(width):
-            # 解像度が変わったので、その位置から開き直させる
-            self.seek(self._position)
+            # 解像度が変わったので、その位置から開き直させる。
+            # seek() ではなく refresh_frame() を使うのは、音声ストリームまで
+            # 張り直すと再生中に音が途切れてしまうため。
+            self.refresh_frame()
 
     # ------------------------------------------------------------------
     # 操作
@@ -261,6 +269,18 @@ class PlaybackEngine:
         self._position = seconds
         self._set_anchor(seconds)
         self.audio.seek(seconds)
+
+    def refresh_frame(self) -> None:
+        """いまの位置のフレームを描き直す (音声には触らない)。
+
+        ウィンドウのリサイズやテーマ変更のように「位置は変わらないが
+        描き直したい」場面で使う。ここで seek() を呼ぶと音声ストリームも
+        張り直されてしまい、再生中に音が途切れる原因になる。
+        """
+        if not self.is_loaded:
+            return
+        with self._state_lock:
+            self._seek_target = self._position
 
     def step(self, frames: int = 1) -> None:
         """コマ送り (再生中なら一時停止してから動かす)。"""

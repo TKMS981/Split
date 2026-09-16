@@ -32,9 +32,28 @@ _OUT_TIME_RE = re.compile(r"out_time=(\d+):(\d{2}):(\d{2}(?:\.\d+)?)")
 
 _MAC_FALLBACK_DIRS = ("/opt/homebrew/bin", "/usr/local/bin", "/usr/bin", "/opt/local/bin")
 
+# 複数ファイルを 1 本として扱うための concat demuxer 用リストの拡張子。
+# playlist.py が書き出し、ここの input_args() が入力オプションを決める。
+CONCAT_SUFFIX = ".splitconcat"
+
 
 class FFmpegNotFound(RuntimeError):
     """ffmpeg 実行ファイルが見つからないとき。"""
+
+
+def is_concat(path: str) -> bool:
+    """連結プレイリスト (.splitconcat) かどうか。"""
+    return str(path).lower().endswith(CONCAT_SUFFIX)
+
+
+def input_args(path: str) -> List[str]:
+    """-i の直前に置く入力オプション。
+
+    連結プレイリストは concat demuxer で開く必要がある。ここを通さずに
+    コマンドを組むと、リストファイルが動画として解釈されて失敗するので、
+    入力を組み立てる箇所は必ずこの関数を経由すること。
+    """
+    return ["-f", "concat", "-safe", "0"] if is_concat(path) else []
 
 
 def subprocess_kwargs() -> dict:
@@ -249,7 +268,7 @@ def _probe_via_ffmpeg(path: str) -> Optional[VideoInfo]:
         return None
     try:
         completed = run_hidden(
-            [ffmpeg, "-hide_banner", "-i", path],
+            [ffmpeg, "-hide_banner"] + input_args(path) + ["-i", path],
             stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, timeout=30)
     except (OSError, subprocess.SubprocessError):
         return None
@@ -307,8 +326,8 @@ def _probe_via_ffprobe(path: str) -> Optional[VideoInfo]:
         ffprobe, "-v", "error",
         "-show_entries", "format=duration,size,format_name",
         "-show_streams",
-        "-of", "json", path,
-    ]
+        "-of", "json",
+    ] + input_args(path) + ["-i", path]
     try:
         completed = run_hidden(
             cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=30)
@@ -376,6 +395,49 @@ _GIF_FILTER = (
 )
 
 
+@dataclass(frozen=True)
+class CropRect:
+    """切り抜き範囲 (元動画のピクセル座標)。
+
+    UI 側は解像度に依存しない 0.0-1.0 の割合で持ち、書き出し直前に
+    from_ratio() で実ピクセルへ直す。
+    """
+
+    x: int
+    y: int
+    width: int
+    height: int
+
+    @classmethod
+    def from_ratio(cls, rect, frame_width: int, frame_height: int):
+        """(x, y, w, h) の割合から実ピクセルの矩形を作る。
+
+        H.264 / yuv420p は幅・高さ・オフセットのいずれも偶数でなければ
+        ならないため、ここで偶数に丸めて枠内へ収める。
+        """
+        if not rect or frame_width <= 0 or frame_height <= 0:
+            return None
+        rx, ry, rw, rh = (float(v) for v in rect)
+        x = int(round(rx * frame_width)) // 2 * 2
+        y = int(round(ry * frame_height)) // 2 * 2
+        width = int(round(rw * frame_width)) // 2 * 2
+        height = int(round(rh * frame_height)) // 2 * 2
+        x = max(0, min(x, max(0, frame_width - 2)))
+        y = max(0, min(y, max(0, frame_height - 2)))
+        width = max(2, min(width, frame_width - x))
+        height = max(2, min(height, frame_height - y))
+        if width >= frame_width and height >= frame_height:
+            return None          # 全面 = クロップなし
+        return cls(x=x, y=y, width=width, height=height)
+
+    @property
+    def filter_arg(self) -> str:
+        return "crop={}:{}:{}:{}".format(self.width, self.height, self.x, self.y)
+
+    def describe(self) -> str:
+        return "{}x{} (x={}, y={})".format(self.width, self.height, self.x, self.y)
+
+
 @dataclass
 class ExportSettings:
     """書き出しの条件をまとめたもの。
@@ -389,6 +451,7 @@ class ExportSettings:
     container: str = SAME_AS_SOURCE
     audio_mode: str = AUDIO_BOTH
     video_preset: str = PRESET_ORIGINAL
+    crop: Optional[CropRect] = None
 
     # ---- 判定 ----
     @property
@@ -408,9 +471,15 @@ class ExportSettings:
         return PRESET_HEIGHTS.get(self.video_preset)
 
     @property
+    def has_crop(self) -> bool:
+        """映像を切り抜くか (音声のみのときは無視する)。"""
+        return self.crop is not None and not self.audio_only
+
+    @property
     def requires_reencode(self) -> bool:
         """ストリームコピーでは実現できない設定か。"""
-        return self.audio_only or self.is_gif or self.scale_height is not None
+        return (self.audio_only or self.is_gif
+                or self.scale_height is not None or self.has_crop)
 
     @property
     def effective_stream_copy(self) -> bool:
@@ -436,6 +505,8 @@ class ExportSettings:
             parts.append("GIF")
         elif self.scale_height:
             parts.append("{}p".format(self.scale_height))
+        if self.has_crop:
+            parts.append("クロップ {}".format(self.crop.describe()))
         if self.video_only:
             parts.append("音声なし")
         return " / ".join(parts)
@@ -466,8 +537,8 @@ def build_cut_command(
 
     cmd = [ffmpeg, "-hide_banner", "-loglevel", "error", "-nostdin", "-y"]
     # -i より前の -ss は高速シーク (入力側シーク)
-    cmd += ["-ss", "{:.3f}".format(max(0.0, start)), "-i", src,
-            "-t", "{:.3f}".format(duration)]
+    cmd += ["-ss", "{:.3f}".format(max(0.0, start))]
+    cmd += input_args(src) + ["-i", src, "-t", "{:.3f}".format(duration)]
 
     if settings.audio_only:
         # 音声のみ抽出
@@ -476,7 +547,10 @@ def build_cut_command(
     elif settings.is_gif:
         # GIF は音声を持てない
         cmd += ["-map", "0:v:0?", "-an", "-sn", "-dn"]
-        cmd += ["-vf", _GIF_FILTER.format(fps=GIF_FPS, width=GIF_WIDTH), "-loop", "0"]
+        # クロップは GIF のパレット生成より前に済ませる
+        chain = _filter_chain(settings,
+                              _GIF_FILTER.format(fps=GIF_FPS, width=GIF_WIDTH))
+        cmd += ["-vf", chain, "-loop", "0"]
     else:
         # 映像 1 本 (+ 音声)。字幕やデータは非互換を避けて捨てる
         cmd += ["-map", "0:v:0?"]
@@ -489,9 +563,13 @@ def build_cut_command(
             cmd += ["-c", "copy", "-avoid_negative_ts", "make_zero"]
         else:
             height = settings.scale_height
+            scale = None
             if height:
                 # 元より大きくしない。-2 は偶数に丸めるため (H.264 の制約)
-                cmd += ["-vf", "scale=w=-2:h=min({}\\,ih)".format(height)]
+                scale = "scale=w=-2:h=min({}\\,ih)".format(height)
+            chain = _filter_chain(settings, scale)
+            if chain:
+                cmd += ["-vf", chain]
             encoder = list(_REENCODE_PRESETS.get(ext, _REENCODE_PRESETS["_default"]))
             if settings.video_only:
                 # 音声コーデック指定は不要なので取り除く
@@ -503,6 +581,20 @@ def build_cut_command(
 
     cmd.append(dst)
     return cmd
+
+
+def _filter_chain(settings: "ExportSettings", tail: Optional[str] = None) -> str:
+    """-vf に渡すフィルタ列を組み立てる。
+
+    クロップは必ず先頭に置く。縮小やパレット生成より前に画素を捨てた方が
+    速く、切り抜き後の大きさを基準に縮小できるため。
+    """
+    parts = []
+    if settings.has_crop:
+        parts.append(settings.crop.filter_arg)
+    if tail:
+        parts.append(tail)
+    return ",".join(parts)
 
 
 def _strip_audio_args(args: List[str]) -> List[str]:
@@ -518,6 +610,34 @@ def _strip_audio_args(args: List[str]) -> List[str]:
             continue
         cleaned.append(token)
     return cleaned
+
+
+def write_concat_list(path: str, segments: Sequence[str]) -> None:
+    """concat demuxer 用のリストファイルを書き出す。
+
+    パスは単一引用符で囲む決まりなので、値の中の ' だけを退避させる。
+    """
+    with open(path, "w", encoding="utf-8") as handle:
+        for segment in segments:
+            handle.write("file '{}'\n".format(
+                os.path.abspath(segment).replace("'", "'\\''")))
+
+
+def build_concat_command(list_file: str, dst: str,
+                         ffmpeg: Optional[str] = None) -> List[str]:
+    """複数の中間ファイルを 1 本に繋ぐコマンド。
+
+    すべて同じ設定で切り出した断片なので、再エンコードせずに
+    demuxer 側で連結できる (一瞬で終わり、画質も落ちない)。
+    """
+    ffmpeg = ffmpeg or require_ffmpeg()
+    ext = os.path.splitext(dst)[1].lower()
+    cmd = [ffmpeg, "-hide_banner", "-loglevel", "error", "-nostdin", "-y",
+           "-f", "concat", "-safe", "0", "-i", list_file, "-c", "copy"]
+    if ext in (".mp4", ".mov", ".m4v"):
+        cmd += ["-movflags", "+faststart"]
+    cmd.append(dst)
+    return cmd
 
 
 @dataclass

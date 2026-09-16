@@ -1,16 +1,36 @@
-"""書き出し処理。別スレッドで ffmpeg を順に実行し、進捗をキューで返す。"""
+"""書き出し処理。別スレッドで ffmpeg を順に実行し、進捗をキューで返す。
+
+書き出す範囲は「区間 (Segment)」の並びとして持つ。
+
+    Segment = (入力ファイル, 開始秒, 終了秒)
+
+1 本の動画から切り出す場合は区間が 1 件。フォルダ読み込み (連結タイムライン)
+でファイルをまたぐ範囲を指定した場合は、元ファイルごとに分かれた複数件になる。
+区間が複数のときは一時フォルダへ個別に書き出してから concat demuxer で
+連結する。断片はすべて同じ設定で作られるため、連結自体は再エンコードなしで
+一瞬で終わる。
+
+「複数クリップを 1 本に結合」も同じ仕組みで、全クリップの区間を順に並べた
+1 つの並びとして扱う。
+"""
 
 from __future__ import annotations
 
 import os
 import queue
+import shutil
+import tempfile
 import threading
+import time
 from dataclasses import dataclass, field, replace
-from typing import List, Optional, Sequence, Tuple
+from typing import Callable, List, Optional, Sequence, Tuple
 
 from . import ffmpeg_tools
-from .clips import Clip, unique_path
-from .ffmpeg_tools import ExportSettings
+from .clips import Clip, render_name, unique_path
+from .config import MERGE_SUFFIX, PRESET_ORIGINAL
+from .ffmpeg_tools import ExportSettings, FFmpegResult
+
+Segment = Tuple[str, float, float]
 
 
 @dataclass
@@ -19,6 +39,8 @@ class ExportItem:
 
     clip: Clip
     destination: str
+    # 実際に切り出す区間。空なら Exporter が source_path から組み立てる。
+    segments: List[Segment] = field(default_factory=list)
 
     @property
     def filename(self) -> str:
@@ -32,10 +54,16 @@ class ExportSummary:
     reencoded: List[str] = field(default_factory=list)
     cancelled: bool = False
     output_dir: str = ""
+    merged: bool = False
+    elapsed: float = 0.0
 
     @property
     def ok(self) -> bool:
         return not self.failed and not self.cancelled
+
+
+def _default_segments(source_path: str, clip: Clip) -> List[Segment]:
+    return [(source_path, clip.start, clip.end)]
 
 
 def plan_exports(
@@ -44,10 +72,15 @@ def plan_exports(
     output_dir: str,
     settings: Optional[ExportSettings] = None,
     overwrite: bool = False,
+    name_template: str = "",
+    resolver: Optional[Callable[[Clip], List[Segment]]] = None,
 ) -> List[ExportItem]:
     """クリップ一覧から、出力先パスを確定した書き出し計画を作る。
 
     拡張子は設定から決まる (GIF なら .gif、音声のみなら .mp3/.m4a/.wav)。
+    name_template を渡すと自動命名の書式を差し替えられる。
+    resolver を渡すと、クリップを元ファイル単位の区間へ割り戻せる
+    (フォルダ読み込みでファイルをまたぐ範囲を扱うため)。
     """
     settings = settings or ExportSettings()
     stem, source_ext = os.path.splitext(os.path.basename(source_path))
@@ -56,7 +89,7 @@ def plan_exports(
     items: List[ExportItem] = []
     used = set()
     for index, clip in enumerate(clips, start=1):
-        filename = clip.output_filename(stem, index, ext)
+        filename = clip.output_filename(stem, index, ext, name_template)
         destination = os.path.join(output_dir, filename)
         if not overwrite:
             destination = unique_path(destination)
@@ -64,8 +97,33 @@ def plan_exports(
         while destination in used:
             destination = unique_path(destination)
         used.add(destination)
-        items.append(ExportItem(clip=clip, destination=destination))
+        segments = resolver(clip) if resolver else _default_segments(source_path, clip)
+        items.append(ExportItem(clip=clip, destination=destination,
+                                segments=list(segments)))
     return items
+
+
+def plan_merge(
+    source_path: str,
+    clips: Sequence[Clip],
+    output_dir: str,
+    settings: Optional[ExportSettings] = None,
+    overwrite: bool = False,
+    name_template: str = "",
+) -> str:
+    """結合書き出しの出力先パスを決める。
+
+    テンプレートは「最初の In 点から最後の Out 点までの 1 本」として
+    展開し、通常の書き出しと区別が付くよう接尾辞を付ける。
+    """
+    settings = settings or ExportSettings()
+    stem, source_ext = os.path.splitext(os.path.basename(source_path))
+    ext = settings.output_extension(source_ext)
+    span = Clip(min(clip.start for clip in clips),
+                max(clip.end for clip in clips))
+    base = render_name(name_template, stem, 1, span) + MERGE_SUFFIX
+    destination = os.path.join(output_dir, base + ext)
+    return destination if overwrite else unique_path(destination)
 
 
 class Exporter(threading.Thread):
@@ -80,17 +138,20 @@ class Exporter(threading.Thread):
         items: Sequence[ExportItem],
         settings: Optional[ExportSettings] = None,
         allow_reencode_fallback: bool = True,
+        merge_destination: str = "",
     ) -> None:
         super().__init__(name="split-exporter", daemon=True)
         self.source_path = source_path
         self.items = list(items)
         self.settings = settings or ExportSettings()
         self.allow_reencode_fallback = allow_reencode_fallback
+        # 空でなければ「全クリップを 1 本に繋いでここへ書き出す」
+        self.merge_destination = merge_destination
         self._cancel = threading.Event()
         self._events: "queue.Queue[Tuple[str, dict]]" = queue.Queue()
-        self.summary = ExportSummary(
-            output_dir=os.path.dirname(items[0].destination) if items else ""
-        )
+        base_dir = merge_destination or (items[0].destination if items else "")
+        self.summary = ExportSummary(output_dir=os.path.dirname(base_dir))
+        self._started_at = 0.0
 
     # ------------------------------------------------------------------
     def cancel(self) -> None:
@@ -100,6 +161,11 @@ class Exporter(threading.Thread):
     def cancelled(self) -> bool:
         return self._cancel.is_set()
 
+    @property
+    def merging(self) -> bool:
+        """結合モードか (1 件だけのときは通常の書き出しと変わらない)。"""
+        return bool(self.merge_destination) and len(self.items) > 1
+
     def poll_event(self) -> Optional[Tuple[str, dict]]:
         try:
             return self._events.get_nowait()
@@ -108,60 +174,54 @@ class Exporter(threading.Thread):
 
     # ------------------------------------------------------------------
     def run(self) -> None:
-        total = len(self.items)
+        self._started_at = time.time()
+        self.summary.merged = self.merging
         try:
             ffmpeg = ffmpeg_tools.require_ffmpeg()
         except ffmpeg_tools.FFmpegNotFound as exc:
             self.summary.failed.append(("ffmpeg", str(exc)))
-            self._events.put(("done", {"summary": self.summary}))
+            self._finish()
             return
 
+        if self.merging:
+            self._run_merge(ffmpeg)
+        else:
+            self._run_each(ffmpeg)
+        self._finish()
+
+    def _finish(self) -> None:
+        self.summary.cancelled = self._cancel.is_set()
+        self.summary.elapsed = max(0.0, time.time() - self._started_at)
+        self._events.put(("done", {"summary": self.summary}))
+
+    # ------------------------------------------------------------------
+    def _run_each(self, ffmpeg: str) -> None:
+        """1 クリップ = 1 ファイルで書き出す (通常モード)。"""
+        total = len(self.items)
         for index, item in enumerate(self.items):
             if self._cancel.is_set():
                 break
 
             self._events.put(("item", {
                 "index": index, "total": total, "filename": item.filename,
-                "status": "start",
+                "status": "start", "parts": len(self._segments_of(item)),
             }))
-
-            def on_progress(fraction: float, _index: int = index) -> None:
-                self._events.put(("progress", {
-                    "index": _index,
-                    "total": total,
-                    "clip": fraction,
-                    "overall": (_index + fraction) / float(total),
-                }))
-
             os.makedirs(os.path.dirname(item.destination) or ".", exist_ok=True)
-            result = self._cut(ffmpeg, item, self.settings, on_progress)
 
-            # ストリームコピーが失敗したら再エンコードで自動リトライ
-            if (not result.ok and not self._cancel.is_set()
-                    and self.settings.effective_stream_copy
-                    and self.allow_reencode_fallback):
-                self._events.put(("item", {
-                    "index": index, "total": total, "filename": item.filename,
-                    "status": "retry",
-                }))
-                result = self._cut(ffmpeg, item,
-                                   replace(self.settings, stream_copy=False),
-                                   on_progress)
-                if result.ok:
-                    self.summary.reencoded.append(item.filename)
+            result = self._produce(ffmpeg, self._segments_of(item),
+                                   item.destination, item.filename,
+                                   self._progress_for(index, total))
 
             if self._cancel.is_set() or result.cancelled:
                 self._cleanup(item.destination)
                 break
 
-            if result.ok and os.path.isfile(item.destination) \
-                    and os.path.getsize(item.destination) > 0:
+            if result.ok and self._written(item.destination):
                 self.summary.succeeded.append(item.destination)
-                status = "ok"
-                message = ""
+                status, message = "ok", ""
             else:
-                message = result.log.strip() or "ffmpeg が異常終了しました (code {})".format(
-                    result.returncode)
+                message = result.log.strip() or \
+                    "ffmpeg が異常終了しました (code {})".format(result.returncode)
                 self.summary.failed.append((item.filename, message))
                 self._cleanup(item.destination)
                 status = "error"
@@ -175,22 +235,183 @@ class Exporter(threading.Thread):
                 "overall": (index + 1) / float(total),
             }))
 
-        self.summary.cancelled = self._cancel.is_set()
-        self._events.put(("done", {"summary": self.summary}))
+    def _run_merge(self, ffmpeg: str) -> None:
+        """全クリップを順に繋いだ 1 本を書き出す。"""
+        destination = self.merge_destination
+        filename = os.path.basename(destination)
+        segments: List[Segment] = []
+        for item in self.items:
+            segments.extend(self._segments_of(item))
+
+        self._events.put(("item", {
+            "index": 0, "total": 1, "filename": filename,
+            "status": "start", "parts": len(segments),
+        }))
+        os.makedirs(os.path.dirname(destination) or ".", exist_ok=True)
+        result = self._produce(ffmpeg, segments, destination, filename,
+                               self._progress_for(0, 1))
+
+        if self._cancel.is_set() or result.cancelled:
+            self._cleanup(destination)
+            return
+        if result.ok and self._written(destination):
+            self.summary.succeeded.append(destination)
+            status, message = "ok", ""
+        else:
+            message = result.log.strip() or \
+                "結合に失敗しました (code {})".format(result.returncode)
+            self.summary.failed.append((filename, message))
+            self._cleanup(destination)
+            status = "error"
+        self._events.put(("item", {
+            "index": 0, "total": 1, "filename": filename,
+            "status": status, "message": message,
+        }))
+        self._events.put(("progress", {
+            "index": 0, "total": 1, "clip": 1.0, "overall": 1.0,
+        }))
 
     # ------------------------------------------------------------------
-    def _cut(self, ffmpeg, item: ExportItem, settings: ExportSettings, on_progress):
+    def _segments_of(self, item: ExportItem) -> List[Segment]:
+        if item.segments:
+            return item.segments
+        return _default_segments(self.source_path, item.clip)
+
+    def _produce(self, ffmpeg: str, segments: Sequence[Segment],
+                 destination: str, label: str, on_progress) -> FFmpegResult:
+        """区間の並びから 1 つの出力ファイルを作る。
+
+        区間が 1 件なら直接切り出す。複数なら一時フォルダへ個別に
+        書き出してから連結する。
+        """
+        if not segments:
+            return FFmpegResult(returncode=-1, log="書き出す区間がありません。")
+        if len(segments) == 1:
+            path, start, end = segments[0]
+            return self._cut(ffmpeg, path, destination, start, end,
+                             self.settings, label, on_progress)
+        return self._cut_join(ffmpeg, segments, destination, label, on_progress)
+
+    def _cut(self, ffmpeg: str, source: str, destination: str,
+             start: float, end: float, settings: ExportSettings,
+             label: str, on_progress) -> FFmpegResult:
+        """1 区間を切り出す (失敗したら再エンコードで 1 度だけ再試行)。"""
+        result = self._run_cut(ffmpeg, source, destination, start, end,
+                               settings, on_progress)
+        if (not result.ok and not self._cancel.is_set()
+                and settings.effective_stream_copy
+                and self.allow_reencode_fallback):
+            self._events.put(("item", {
+                "index": 0, "total": 1, "filename": label, "status": "retry",
+            }))
+            result = self._run_cut(ffmpeg, source, destination, start, end,
+                                   replace(settings, stream_copy=False),
+                                   on_progress)
+            if result.ok and label not in self.summary.reencoded:
+                self.summary.reencoded.append(label)
+        return result
+
+    def _run_cut(self, ffmpeg: str, source: str, destination: str,
+                 start: float, end: float, settings: ExportSettings,
+                 on_progress) -> FFmpegResult:
         cmd = ffmpeg_tools.build_cut_command(
-            self.source_path, item.destination,
-            item.clip.start, item.clip.end,
-            settings=settings, ffmpeg=ffmpeg,
-        )
+            source, destination, start, end, settings=settings, ffmpeg=ffmpeg)
         return ffmpeg_tools.run_ffmpeg(
-            cmd,
-            total_duration=item.clip.duration,
-            on_progress=on_progress,
-            cancel_event=self._cancel,
-        )
+            cmd, total_duration=max(0.0, end - start),
+            on_progress=on_progress, cancel_event=self._cancel)
+
+    def _cut_join(self, ffmpeg: str, segments: Sequence[Segment],
+                  destination: str, label: str, on_progress) -> FFmpegResult:
+        """複数区間を切り出して 1 本に連結する。
+
+        GIF は concat demuxer で繋げないので、いったん動画として繋いでから
+        最後に GIF へ変換する。クロップは断片の時点で適用済みなので、
+        変換時には外す。
+        """
+        gif = self.settings.is_gif
+        segment_settings = replace(self.settings, video_preset=PRESET_ORIGINAL) \
+            if gif else self.settings
+        segment_ext = ".mp4" if gif else (os.path.splitext(destination)[1] or ".mp4")
+        # 断片 n 個 + 連結 1 回 (+ GIF 変換 1 回)
+        steps = len(segments) + 1 + (1 if gif else 0)
+        temp_dir = tempfile.mkdtemp(prefix="split_join_")
+        try:
+            produced: List[str] = []
+            total_duration = 0.0
+            for index, (path, start, end) in enumerate(segments):
+                if self._cancel.is_set():
+                    return FFmpegResult(returncode=-1, cancelled=True)
+                self._events.put(("item", {
+                    "index": index, "total": steps, "filename": label,
+                    "status": "part", "part": index + 1, "parts": len(segments),
+                }))
+                piece = os.path.join(temp_dir,
+                                     "seg_{:04d}{}".format(index, segment_ext))
+                result = self._cut(ffmpeg, path, piece, start, end,
+                                   segment_settings, label,
+                                   self._sub_progress(on_progress, index, steps))
+                if not (result.ok and self._written(piece)):
+                    if result.cancelled or self._cancel.is_set():
+                        return result
+                    return FFmpegResult(
+                        returncode=result.returncode,
+                        log=result.log or "{} 番目の区間を切り出せませんでした。".format(
+                            index + 1))
+                produced.append(piece)
+                total_duration += max(0.0, end - start)
+
+            self._events.put(("item", {
+                "index": len(segments), "total": steps, "filename": label,
+                "status": "merge",
+            }))
+            joined = os.path.join(temp_dir, "joined" + segment_ext) if gif \
+                else destination
+            list_file = os.path.join(temp_dir, "segments.txt")
+            ffmpeg_tools.write_concat_list(list_file, produced)
+            result = ffmpeg_tools.run_ffmpeg(
+                ffmpeg_tools.build_concat_command(list_file, joined, ffmpeg),
+                total_duration=total_duration,
+                on_progress=self._sub_progress(on_progress, len(segments), steps),
+                cancel_event=self._cancel)
+            if result.ok and gif and not self._cancel.is_set():
+                self._events.put(("item", {
+                    "index": steps - 1, "total": steps, "filename": label,
+                    "status": "convert",
+                }))
+                cmd = ffmpeg_tools.build_cut_command(
+                    joined, destination, 0.0, total_duration,
+                    settings=replace(self.settings, crop=None), ffmpeg=ffmpeg)
+                result = ffmpeg_tools.run_ffmpeg(
+                    cmd, total_duration=total_duration,
+                    on_progress=self._sub_progress(on_progress, steps - 1, steps),
+                    cancel_event=self._cancel)
+            return result
+        finally:
+            shutil.rmtree(temp_dir, ignore_errors=True)
+
+    # ------------------------------------------------------------------
+    def _progress_for(self, index: int, total: int) -> Callable[[float], None]:
+        """項目 index の進捗を全体の進捗へ変換して流す。"""
+        def on_progress(fraction: float) -> None:
+            self._events.put(("progress", {
+                "index": index, "total": total, "clip": fraction,
+                "overall": (index + max(0.0, min(1.0, fraction))) / float(total),
+            }))
+        return on_progress
+
+    @staticmethod
+    def _sub_progress(on_progress, step: int, steps: int):
+        """1 項目の中の step 番目として進捗を按分する。"""
+        def report(fraction: float) -> None:
+            on_progress((step + max(0.0, min(1.0, fraction))) / float(steps))
+        return report
+
+    @staticmethod
+    def _written(path: str) -> bool:
+        try:
+            return os.path.isfile(path) and os.path.getsize(path) > 0
+        except OSError:
+            return False
 
     @staticmethod
     def _cleanup(path: str) -> None:

@@ -58,8 +58,7 @@ def _keyframes_via_ffprobe(path: str, timeout: float) -> List[float]:
         "-select_streams", "v:0",
         "-show_entries", "packet=pts_time,flags",
         "-of", "csv=p=0",
-        path,
-    ]
+    ] + ffmpeg_tools.input_args(path) + ["-i", path]
     try:
         completed = ffmpeg_tools.run_background(
             cmd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=timeout)
@@ -91,8 +90,9 @@ def _keyframes_via_ffmpeg(path: str, timeout: float) -> List[float]:
         return []
     cmd = [
         ffmpeg, "-hide_banner", "-loglevel", "info", "-nostdin",
-    ] + _hwaccel_args() + [
-        "-skip_frame", "nokey", "-i", path,
+    ] + _hwaccel_args() + ["-skip_frame", "nokey"] \
+        + ffmpeg_tools.input_args(path) + [
+        "-i", path,
         "-vf", "showinfo", "-an", "-sn", "-f", "null", "-",
     ]
     try:
@@ -153,8 +153,9 @@ def grab_thumbnail(path: str, seconds: float, size: Tuple[int, int],
     width, height = size
     cmd = [
         ffmpeg, "-hide_banner", "-loglevel", "error", "-nostdin",
-    ] + _hwaccel_args() + [
-        "-ss", "{:.3f}".format(max(0.0, seconds)), "-i", path,
+    ] + _hwaccel_args() + ["-ss", "{:.3f}".format(max(0.0, seconds))] \
+        + ffmpeg_tools.input_args(path) + [
+        "-i", path,
         "-frames:v", "1", "-an", "-sn",
         "-f", "rawvideo", "-pix_fmt", "rgb24", "-s", "{}x{}".format(width, height),
         "pipe:1",

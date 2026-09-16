@@ -65,6 +65,15 @@ if BUNDLE_FFMPEG:
 icon_mac = os.path.join(ASSETS, "icon.icns")
 icon_win = os.path.join(ASSETS, "icon.ico")
 
+# アイコンは 2 箇所で要る。
+#   * 実行ファイル自体の見た目 (エクスプローラ / ショートカット) → EXE(icon=...)
+#   * 実行中ウィンドウとタスクバーの見た目 → アプリが起動時に読み込む
+# 後者のために、アイコンファイル自体も assets/ として同梱する。
+for _icon in (icon_mac, icon_win):
+    if os.path.exists(_icon):
+        datas.append((_icon, "assets"))
+        print("[Split.spec] アイコンを同梱します: {}".format(os.path.basename(_icon)))
+
 a = Analysis(
     [os.path.join(PROJECT_ROOT, "main.py")],
     pathex=[PROJECT_ROOT],

@@ -207,7 +207,9 @@ class FFmpegVideoSource(BaseVideoSource):
         # ffmpeg が対応していない種類は自動的に外れる。
         cmd += ffmpeg_tools.hwaccel_args()
 
-        cmd += ["-ss", "{:.3f}".format(max(0.0, start)), "-i", self.path]
+        cmd += ["-ss", "{:.3f}".format(max(0.0, start))]
+        # 連結プレイリストは concat demuxer として開く
+        cmd += ffmpeg_tools.input_args(self.path) + ["-i", self.path]
 
         if self.proxy:
             # 縮小を ffmpeg 側で行う (プロキシデコード)。
@@ -311,19 +313,38 @@ def proxy_size_for(width: int, height: int,
             max(2, int(height * scale) // 2 * 2))
 
 
-def open_video(path: str, display_width: int = 0) -> Tuple[BaseVideoSource, Optional[VideoInfo]]:
+def open_video(path: str, display_width: int = 0,
+               info: Optional[VideoInfo] = None
+               ) -> Tuple[BaseVideoSource, Optional[VideoInfo]]:
     """動画を開き、(デコーダ, メタ情報) を返す。
 
     原寸が大きい動画 (4K など) は ffmpeg 側で縮小しながらデコードする
     「プロキシデコード」を使う。Python 側が 4K のフレームを触らずに済むため、
     60fps でもコマ落ちしない。書き出しは常に原寸のファイルから行うので、
     この縮小は画質に影響しない。
+
+    info を渡すと ffprobe を省略してその値を使う。連結プレイリストは
+    concat demuxer が尺を返さないため、呼び出し側が合計値を詰めた
+    VideoInfo を渡す必要がある。
     """
     if not os.path.isfile(path):
         raise VideoOpenError("ファイルが見つかりません: {}".format(path))
 
-    info = ffmpeg_tools.probe(path)
+    if info is None:
+        info = ffmpeg_tools.probe(path)
     errors = []
+
+    if ffmpeg_tools.is_concat(path):
+        # リストファイルは OpenCV では開けないので ffmpeg 経路だけを使う
+        proxy = None
+        if info is not None and info.width > PROXY_TRIGGER_WIDTH:
+            max_width = PROXY_MAX_WIDTH
+            if display_width > 0:
+                max_width = min(max_width, proxy_target_width(display_width))
+            proxy = proxy_size_for(info.width, info.height,
+                                   max_width=max_width,
+                                   max_height=PROXY_MAX_HEIGHT)
+        return FFmpegVideoSource(path, info, proxy_size=proxy), info
 
     if info is not None and info.width > PROXY_TRIGGER_WIDTH:
         # プレビュー領域に合わせた幅まで落とす (既定は 1920 以下)

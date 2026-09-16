@@ -1,0 +1,285 @@
+"""独立したウィンドウで出すダイアログ。
+
+* PlaylistDialog …… フォルダ読み込み時にファイルの並びを確認・調整する
+* ExportResultDialog …… 書き出し結果のサマリと後片付け (フォルダを開く / ログ保存)
+
+どちらも CTkToplevel なので、テーマ (ThemeManager) はメインウィンドウと
+共通のものが自動で適用される。
+"""
+
+from __future__ import annotations
+
+import os
+import time
+from tkinter import filedialog, messagebox, ttk
+from typing import Callable, List, Optional, Sequence
+
+import customtkinter as ctk
+
+from ..config import APP_NAME, COLORS
+from ..playlist import SORT_MODES, SORT_NAME, sort_paths
+from .theme import (PAD_ITEM, PAD_SECTION, apply_window_icon, font,
+                    setup_ttk_styles)
+
+
+class _ModalDialog(ctk.CTkToplevel):
+    """親ウィンドウの中央に出る、閉じるまで操作を受け取るウィンドウ。"""
+
+    def __init__(self, parent, title: str, size=(760, 520)) -> None:
+        super().__init__(parent)
+        self.title(title)
+        self.result = None
+        self._parent = parent
+        self.configure(fg_color=COLORS["bg"])
+        self.minsize(*size)
+        self.transient(parent)
+        # CustomTkinter が自前のロゴを入れてしまう前に設定する
+        apply_window_icon(self)
+        self.protocol("WM_DELETE_WINDOW", self._on_cancel)
+        self.bind("<Escape>", lambda _e: self._on_cancel())
+        self._place(size)
+
+    def _place(self, size) -> None:
+        """親の中央に置く (画面外へはみ出さないように丸める)。"""
+        self.update_idletasks()
+        width, height = size
+        try:
+            x = self._parent.winfo_rootx() + (self._parent.winfo_width() - width) // 2
+            y = self._parent.winfo_rooty() + (self._parent.winfo_height() - height) // 3
+        except Exception:
+            x = y = 100
+        x = max(0, min(x, self.winfo_screenwidth() - width))
+        y = max(0, min(y, self.winfo_screenheight() - height))
+        self.geometry("{}x{}+{}+{}".format(width, height, int(x), int(y)))
+
+    def show(self):
+        """閉じられるまで待って結果を返す。"""
+        self.update_idletasks()
+        try:
+            self.grab_set()
+        except Exception:
+            pass          # 環境によっては掴めないが、動作はする
+        self.focus_force()
+        self.wait_window()
+        return self.result
+
+    def _on_cancel(self) -> None:
+        self.result = None
+        self.destroy()
+
+
+class PlaylistDialog(_ModalDialog):
+    """フォルダ内の動画を「1 本の連続タイムライン」に並べるダイアログ。
+
+    並び順を選ぶだけでなく、不要なファイルを外したり手動で入れ替えたり
+    できる。決定すると並び順そのままのパス一覧を返す。
+    """
+
+    def __init__(self, parent, paths: Sequence[str], folder: str = "",
+                 sort_mode: str = SORT_NAME) -> None:
+        super().__init__(parent, "フォルダの動画を並べる", size=(820, 560))
+        self._paths: List[str] = list(paths)
+        self.sort_var = ctk.StringVar(value=sort_mode)
+        self.summary_var = ctk.StringVar(value="")
+
+        self.grid_columnconfigure(0, weight=1)
+        self.grid_rowconfigure(2, weight=1)
+
+        head = ctk.CTkFrame(self, fg_color="transparent")
+        head.grid(row=0, column=0, sticky="ew", padx=PAD_SECTION, pady=(16, 4))
+        head.grid_columnconfigure(1, weight=1)
+        ctk.CTkLabel(head, text=os.path.basename(folder) or "選択したファイル",
+                     font=font(16, "bold"), anchor="w").grid(
+            row=0, column=0, sticky="w")
+        ctk.CTkLabel(head, textvariable=self.summary_var, font=font(11, mono=True),
+                     text_color=COLORS["text_dim"], anchor="e").grid(
+            row=0, column=1, sticky="e")
+        ctk.CTkLabel(
+            self,
+            text="上から順に 1 本の動画として扱います。分割されたドラレコ素材は"
+                 "名前順、カメラをまたぐ場合は日時順が確実です。",
+            font=font(11), text_color=COLORS["text_dim"], anchor="w",
+            justify="left", wraplength=760).grid(
+            row=1, column=0, sticky="ew", padx=PAD_SECTION, pady=(0, 8))
+
+        body = ctk.CTkFrame(self, fg_color="transparent")
+        body.grid(row=2, column=0, sticky="nsew", padx=PAD_SECTION)
+        body.grid_columnconfigure(0, weight=1)
+        body.grid_rowconfigure(0, weight=1)
+
+        setup_ttk_styles(self)
+        wrap = ctk.CTkFrame(body, fg_color=COLORS["field"], corner_radius=8)
+        wrap.grid(row=0, column=0, sticky="nsew")
+        wrap.grid_columnconfigure(0, weight=1)
+        wrap.grid_rowconfigure(0, weight=1)
+
+        columns = ("no", "name", "size", "time")
+        self.tree = ttk.Treeview(wrap, columns=columns, show="headings",
+                                 style="Split.Treeview", selectmode="browse")
+        for key, title, width, anchor in (
+                ("no", "#", 48, "center"),
+                ("name", "ファイル名", 380, "w"),
+                ("size", "サイズ", 110, "e"),
+                ("time", "更新日時", 170, "center")):
+            self.tree.heading(key, text=title)
+            self.tree.column(key, width=width, anchor=anchor,
+                             stretch=(key == "name"))
+        self.tree.grid(row=0, column=0, sticky="nsew", padx=6, pady=6)
+        scroll = ttk.Scrollbar(wrap, orient="vertical", command=self.tree.yview,
+                               style="Split.Vertical.TScrollbar")
+        scroll.grid(row=0, column=1, sticky="ns", pady=6, padx=(0, 6))
+        self.tree.configure(yscrollcommand=scroll.set)
+
+        side = ctk.CTkFrame(body, fg_color="transparent")
+        side.grid(row=0, column=1, sticky="n", padx=(PAD_ITEM * 2, 0))
+        ctk.CTkLabel(side, text="並び順", font=font(11, "bold"),
+                     text_color=COLORS["text_dim"]).pack(anchor="w")
+        ctk.CTkOptionMenu(side, variable=self.sort_var, values=list(SORT_MODES),
+                          width=124, height=32, font=font(12),
+                          command=lambda _v: self._apply_sort(),
+                          fg_color=COLORS["field"], button_color=COLORS["border"],
+                          button_hover_color=COLORS["accent"]).pack(pady=(3, 12))
+        for text, command in (("▲ 上へ", lambda: self._move(-1)),
+                              ("▼ 下へ", lambda: self._move(1)),
+                              ("この行を外す", self._remove)):
+            ctk.CTkButton(side, text=text, width=124, height=32, font=font(12),
+                          fg_color=COLORS["panel"], hover_color=COLORS["hover"],
+                          text_color=COLORS["text"], command=command).pack(pady=3)
+
+        foot = ctk.CTkFrame(self, fg_color="transparent")
+        foot.grid(row=3, column=0, sticky="ew", padx=PAD_SECTION, pady=16)
+        foot.grid_columnconfigure(0, weight=1)
+        ctk.CTkButton(foot, text="キャンセル", width=110, height=38, font=font(13),
+                      fg_color=COLORS["panel"], hover_color=COLORS["hover"],
+                      text_color=COLORS["text"], command=self._on_cancel).grid(
+            row=0, column=1, padx=(0, 9))
+        ctk.CTkButton(foot, text="連続タイムラインとして読み込む", width=236,
+                      height=38, font=font(13, "bold"),
+                      command=self._on_accept).grid(row=0, column=2)
+
+        self._apply_sort()
+
+    # ------------------------------------------------------------------
+    def _apply_sort(self) -> None:
+        self._paths = sort_paths(self._paths, self.sort_var.get())
+        self._refresh()
+
+    def _refresh(self, select: Optional[int] = None) -> None:
+        self.tree.delete(*self.tree.get_children())
+        total = 0
+        for index, path in enumerate(self._paths):
+            try:
+                stat = os.stat(path)
+                size, mtime = stat.st_size, stat.st_mtime
+            except OSError:
+                size, mtime = 0, 0
+            total += size
+            self.tree.insert("", "end", iid=str(index), values=(
+                index + 1, os.path.basename(path),
+                "{:,.1f} MB".format(size / (1024 * 1024)),
+                time.strftime("%Y-%m-%d %H:%M", time.localtime(mtime)) if mtime else "-",
+            ))
+        self.summary_var.set("{} ファイル / {:,.1f} MB".format(
+            len(self._paths), total / (1024 * 1024)))
+        if select is not None and 0 <= select < len(self._paths):
+            self.tree.selection_set(str(select))
+            self.tree.see(str(select))
+
+    def _selected(self) -> Optional[int]:
+        selection = self.tree.selection()
+        return int(selection[0]) if selection else None
+
+    def _move(self, delta: int) -> None:
+        index = self._selected()
+        if index is None:
+            return
+        target = index + delta
+        if not (0 <= target < len(self._paths)):
+            return
+        self._paths[index], self._paths[target] = self._paths[target], self._paths[index]
+        self._refresh(select=target)
+
+    def _remove(self) -> None:
+        index = self._selected()
+        if index is None or len(self._paths) <= 1:
+            return
+        del self._paths[index]
+        self._refresh(select=min(index, len(self._paths) - 1))
+
+    def _on_accept(self) -> None:
+        if not self._paths:
+            return
+        self.result = (list(self._paths), self.sort_var.get())
+        self.destroy()
+
+
+class ExportResultDialog(_ModalDialog):
+    """書き出し結果のサマリを出し、そのまま後片付けまでできるダイアログ。"""
+
+    def __init__(self, parent, title: str, summary_text: str, output_dir: str,
+                 on_open: Optional[Callable[[], None]] = None,
+                 failed: bool = False) -> None:
+        super().__init__(parent, "書き出し結果", size=(720, 520))
+        self._text = summary_text
+        self._output_dir = output_dir
+        self._on_open = on_open
+
+        self.grid_columnconfigure(0, weight=1)
+        self.grid_rowconfigure(2, weight=1)
+
+        ctk.CTkLabel(self, text=title, font=font(17, "bold"),
+                     text_color=COLORS["danger"] if failed else COLORS["accent"],
+                     anchor="w").grid(row=0, column=0, sticky="ew",
+                                      padx=PAD_SECTION, pady=(18, 2))
+        ctk.CTkLabel(self, text="出力先: {}".format(output_dir or "-"),
+                     font=font(11, mono=True), text_color=COLORS["text_dim"],
+                     anchor="w", wraplength=660, justify="left").grid(
+            row=1, column=0, sticky="ew", padx=PAD_SECTION, pady=(0, 10))
+
+        # 等幅 (Consolas) は日本語を代替フォントで描くため、環境によっては
+        # 一部の漢字が欠ける。ログは UI フォントで出して取りこぼしを避ける。
+        box = ctk.CTkTextbox(self, font=font(12), wrap="none",
+                             fg_color=COLORS["field"], text_color=COLORS["text"])
+        box.grid(row=2, column=0, sticky="nsew", padx=PAD_SECTION)
+        box.insert("1.0", summary_text)
+        box.configure(state="disabled")
+
+        foot = ctk.CTkFrame(self, fg_color="transparent")
+        foot.grid(row=3, column=0, sticky="ew", padx=PAD_SECTION, pady=16)
+        foot.grid_columnconfigure(0, weight=1)
+        ctk.CTkButton(foot, text="ログを保存…", width=120, height=38, font=font(12),
+                      fg_color=COLORS["panel"], hover_color=COLORS["hover"],
+                      text_color=COLORS["text"], command=self._save_log).grid(
+            row=0, column=1, padx=(0, 9))
+        self.open_button = ctk.CTkButton(
+            foot, text="出力フォルダを開く", width=170, height=38,
+            font=font(13, "bold"), command=self._open_folder)
+        self.open_button.grid(row=0, column=2, padx=(0, 9))
+        if not output_dir or not os.path.isdir(output_dir):
+            self.open_button.configure(state="disabled")
+        ctk.CTkButton(foot, text="閉じる", width=96, height=38, font=font(12),
+                      fg_color=COLORS["panel"], hover_color=COLORS["hover"],
+                      text_color=COLORS["text"], command=self._on_cancel).grid(
+            row=0, column=3)
+
+    def _open_folder(self) -> None:
+        if self._on_open is not None:
+            self._on_open()
+
+    def _save_log(self) -> None:
+        initial = "split_export_{}.txt".format(time.strftime("%Y%m%d_%H%M%S"))
+        path = filedialog.asksaveasfilename(
+            parent=self, title="書き出しログを保存", defaultextension=".txt",
+            initialfile=initial, initialdir=self._output_dir or None,
+            filetypes=[("テキスト", "*.txt"), ("すべてのファイル", "*.*")])
+        if not path:
+            return
+        try:
+            with open(path, "w", encoding="utf-8") as handle:
+                handle.write(self._text)
+        except OSError as exc:
+            messagebox.showerror(APP_NAME, "ログを保存できませんでした。\n{}".format(exc),
+                                 parent=self)
+            return
+        messagebox.showinfo(APP_NAME, "ログを保存しました。\n{}".format(path),
+                            parent=self)

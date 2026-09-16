@@ -194,6 +194,27 @@ def _selftest(video: str = "") -> int:
         except Exception as exc:
             report(module, str(exc), False)
 
+    # --- プロジェクトの保存 / 復元 (動画が無くても確認できる) ---
+    try:
+        from split_app import project as project_mod
+        from split_app.clips import Clip
+
+        data = project_mod.ProjectData(
+            paths=[__file__],
+            clips=[Clip(1.0, 2.5, "clip", "メモ", 1)],
+            in_point=1.0, out_point=2.5, name_template="{stem}_{index:02d}")
+        with tempfile.TemporaryDirectory() as tmp:
+            path = os.path.join(tmp, "selftest" + project_mod.PROJECT_EXTENSION)
+            project_mod.save(path, data)
+            restored = project_mod.load(path)
+        same = (len(restored.clips) == 1
+                and restored.clips[0].note == "メモ"
+                and restored.in_point == 1.0)
+        report("プロジェクト保存/復元", "往復に成功" if same else "内容が一致しません",
+               same)
+    except Exception as exc:
+        report("プロジェクト保存/復元", "使用不可: {}".format(exc), False)
+
     if video:
         print("-" * 64)
         if not os.path.isfile(video):
@@ -211,6 +232,29 @@ def _selftest(video: str = "") -> int:
 
         keyframes = list_keyframes(video)
         report("キーフレーム解析", "{} 個".format(len(keyframes)), bool(keyframes))
+
+        # 連結タイムライン: 同じ動画を 2 本並べて「1 本」として扱えるか。
+        # concat demuxer が使える環境かどうかがこれで分かる。
+        from split_app import playlist as playlist_mod
+        from split_app.analysis import grab_thumbnail
+
+        chain = playlist_mod.build([video, video])
+        expected = (info.duration * 2) if info else 0.0
+        joined = abs(chain.duration - expected) < 0.5 if expected else False
+        report("連結タイムライン", "{:.2f}秒 (2 本合計)".format(chain.duration), joined)
+        try:
+            # 2 本目に当たる位置のフレームを取り出せれば、
+            # concat 入力でのシークまで通っている
+            offset = chain.duration * 0.75
+            thumb = grab_thumbnail(chain.concat_path(), offset, (64, 36))
+            report("連結位置のフレーム取得",
+                   "{:.2f}秒 の 1 枚".format(offset), thumb is not None)
+            # ファイルをまたぐ範囲が元ファイル単位へ割り戻されるか
+            spans = chain.segments(info.duration - 0.5, info.duration + 0.5) \
+                if info else []
+            report("跨ぎ範囲の割り戻し", "{} 区間".format(len(spans)), len(spans) == 2)
+        finally:
+            chain.close()
 
         with tempfile.TemporaryDirectory() as tmp:
             end = min(info.duration if info else 2.0, 2.0)

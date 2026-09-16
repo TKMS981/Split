@@ -6,6 +6,7 @@ import json
 import os
 import sys
 from pathlib import Path
+from typing import Optional
 
 APP_NAME = "Split"
 APP_VERSION = "1.0.0"
@@ -32,32 +33,68 @@ THEMES = (THEME_SYSTEM, THEME_DARK, THEME_LIGHT)
 # 配色。値は (ライトモード, ダークモード) のタプル。
 # CustomTkinter のウィジェットはこのタプルをそのまま渡すと自動で切り替わる。
 # tk.Canvas など自前描画の部分は theme.color() で単色に解決して使う。
+#
+# macOS のシステムカラーを下敷きにした階層構造で、面の重なりを明度差で示す。
+#
+#   bg (最背面) < panel (パネル面) < panel_alt (段差のある面) < field (入力面)
+#
+# 明度差は小さく保ち、輪郭は border の控えめなスモーキーグレーで示す。
+# hover 系は「ダークでは明るく・ライトでは暗く」変化させ、押下感を自然にする。
 COLORS = {
-    "bg":           ("#eef0f4", "#16181d"),
-    "panel":        ("#ffffff", "#1e2128"),
-    "panel_alt":    ("#e6e9ef", "#262a33"),
-    "border":       ("#ccd2dd", "#333845"),
-    "text":         ("#1a1d24", "#e8eaf0"),
-    "text_dim":     ("#6b7280", "#8b93a7"),
-    "accent":       ("#2f6df0", "#4c8dff"),
-    "accent_hover": ("#2558c8", "#3b7ae8"),
-    "in":           ("#12855a", "#3ecf8e"),
-    "out":          ("#d13b3b", "#ff6b6b"),
-    "range":        ("#bfe3d2", "#2f6b52"),
-    "clip":         ("#d98e2b", "#f0a04b"),
-    "playhead":     ("#11141a", "#ffffff"),
-    "track":        ("#d8dde6", "#2b2f3a"),
-    "danger":       ("#d13b3b", "#e5484d"),
-    "danger_hover": ("#b32e2e", "#c93c40"),
-    "keyframe":     ("#9aa3b4", "#5a6275"),
-    "preview_bg":   ("#20242c", "#000000"),
+    # --- 面の階層 ---
+    "bg":           ("#f1f2f6", "#121317"),
+    "panel":        ("#ffffff", "#1c1d23"),
+    "panel_alt":    ("#e9ebf1", "#23252c"),
+    "field":        ("#ffffff", "#2a2c34"),
+    "hover":        ("#e3e6ed", "#2f313a"),
+    "border":       ("#d6dae3", "#33353f"),
+
+    # --- 文字 ---
+    "text":         ("#14161b", "#f2f3f7"),
+    "text_dim":     ("#6d7380", "#9aa0ae"),
+
+    # --- アクセント (macOS システムブルー) ---
+    "accent":       ("#007aff", "#0a84ff"),
+    "accent_hover": ("#0063d1", "#3d9bff"),
+
+    # --- In / Out / クリップ ---
+    # ライト側は文字色としても使うため暗め、ダーク側は macOS の
+    # システムグリーン / レッド / オレンジをそのまま使う。
+    "in":           ("#18874a", "#30d158"),
+    "in_hover":     ("#12703c", "#5cdc7b"),
+    "out":          ("#d93a30", "#ff453a"),
+    "out_hover":    ("#c0322a", "#ff6b61"),
+    "clip":         ("#e89000", "#ff9f0a"),
+    "clip_hover":   ("#cf8000", "#ffb340"),
+    "danger":       ("#d93a30", "#ff453a"),
+    "danger_hover": ("#c0322a", "#ff6b61"),
+
+    # --- クロップ枠 (macOS システムティール) ---
+    "crop":         ("#1f9aa8", "#40c8e0"),
+    "crop_shade":   ("#14161b", "#000000"),
+
+    # --- タイムライン ---
+    "range":        ("#cfe3ff", "#12395f"),
+    "playhead":     ("#14161b", "#ffffff"),
+    "track":        ("#dbdfe8", "#2a2c34"),
+    "keyframe":     ("#a8aebc", "#585c6a"),
+    "preview_bg":   ("#14161b", "#08090c"),
+
+    # --- 音声波形 ---
+    # 波形レーンの下地と、In/Out 範囲の外/内で使い分ける 2 色。
+    "wave_bg":      ("#e6e9f0", "#17181d"),
+    "wave":         ("#b0b7c4", "#4c5160"),
+    "wave_active":  ("#007aff", "#0a84ff"),
 }
 
-# 色付きボタンの上に載せる文字色 (背景が固定色なのでテーマに依存しない)
+# 色付きボタンの上に載せる文字色。
+# 背景 (in / out / clip) がモードで明るさを変えるので、こちらもタプルで持つ。
+# ライトは暗い背景に白、ダークは明るい背景に黒を載せてコントラストを稼ぐ。
 ON_ACCENT_TEXT = "#ffffff"
-ON_IN_TEXT = "#04160e"
-ON_OUT_TEXT = "#2a0f0f"
-ON_CLIP_TEXT = "#2a1a06"
+ON_IN_TEXT = ("#ffffff", "#06220f")
+ON_OUT_TEXT = ("#ffffff", "#2b0b08")
+# クリップのオレンジは両モードとも明るいので、文字は濃い色で固定する。
+ON_CLIP_TEXT = ("#2b1c06", "#2b1c06")
 
 
 # 書き出しの音声モード ----------------------------------------------------
@@ -131,12 +168,50 @@ def hwaccel_mode() -> str:
 # デバイスを開くときに試すサンプリングレートの候補 (先頭は動画に合わせた値)
 AUDIO_FALLBACK_RATES = (48000, 44100)
 
+# 音声波形 ----------------------------------------------------------------
+# 波形は「表示用の縦線 1 本あたり 1 ピーク」まで間引いて保持する。
+# 1400 本あれば 4K ディスプレイの全画面幅でも足りるうえ、2 時間の動画でも
+# メモリは 11KB 程度にしかならない。
+WAVEFORM_BUCKETS = 1400
+# 解析用にリサンプルするレート。ピーク検出が目的なので音質は要らない。
+# 低いほど ffmpeg からの転送量が減る (8kHz モノラルで 1 時間 = 約 57MB)。
+WAVEFORM_RATE = 8000
+WAVEFORM_CACHE_ITEMS = 8       # メモリに残す波形の本数
+WAVEFORM_CACHE_DAYS = 30       # ディスクキャッシュの保持期間 (日)
+
 # 解析まわり --------------------------------------------------------------
 THUMBNAIL_COUNT = 20      # フィルムストリップの分割数
 THUMBNAIL_HEIGHT = 54     # 抽出するサムネイルの高さ (px)
 KEYFRAME_SNAP_TOLERANCE = 5.0   # これ以上離れたキーフレームには吸着しない (秒)
 
 MIN_CLIP_DURATION = 0.05  # これより短い範囲は書き出さない (秒)
+
+# 確認再生 ----------------------------------------------------------------
+# In 点の手前 / Out 点の後ろを再生して、カット位置を耳と目で確かめるための値。
+PREROLL_SECONDS = 2.0      # In 点の何秒前から再生するか
+POSTROLL_SECONDS = 2.0     # Out 点の何秒後まで再生するか
+REVIEW_TAIL_SECONDS = 1.0  # 確認再生で境界を越えてから止まるまでの余韻
+
+# 書き出しファイル名 ------------------------------------------------------
+# テンプレートは str.format() で展開する。書式指定もそのまま使えるので
+# {index:02d} のような桁揃えが書ける。
+DEFAULT_NAME_TEMPLATE = "{stem}_{index:02d}"
+
+# (変数, 説明, 例) …… ヘルプダイアログとテンプレート検証の両方で使う
+NAME_TEMPLATE_VARIABLES = (
+    ("{stem}", "元動画のファイル名 (拡張子なし)", "holiday"),
+    ("{index}", "1 から始まる連番 ({index:02d} で 0 埋め)", "3"),
+    ("{start_tc}", "In 点のタイムコード", "000012_500"),
+    ("{end_tc}", "Out 点のタイムコード", "000018_250"),
+    ("{duration}", "クリップの長さ", "000005_750"),
+    ("{name}", "リストで付けた出力名 (未設定なら空)", "opening"),
+    ("{note}", "クリップのメモ/ラベル (未設定なら空)", "景色良い"),
+    ("{date}", "書き出した日付", "20260916"),
+    ("{time}", "書き出した時刻", "1430"),
+)
+
+# 結合書き出しのファイル名に付く接尾辞
+MERGE_SUFFIX = "_merged"
 
 
 def is_frozen() -> bool:
@@ -150,6 +225,19 @@ def resource_dir() -> Path:
     if meipass:
         return Path(meipass)
     return Path(__file__).resolve().parent.parent
+
+
+def asset_path(name: str) -> Optional[Path]:
+    """assets/ に同梱したファイルのパス (無ければ None)。
+
+    パッケージ版では PyInstaller の展開先、スクリプト版ではリポジトリ内の
+    assets/ を見る。どちらでも同じ呼び方で済むようにするための関数。
+    """
+    candidate = resource_dir() / "assets" / name
+    try:
+        return candidate if candidate.is_file() else None
+    except OSError:
+        return None
 
 
 def config_dir() -> Path:
