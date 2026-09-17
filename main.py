@@ -110,7 +110,22 @@ def _check_dependencies() -> list:
 
 
 def _selftest_resilience(report) -> None:
-    """設定ファイルの自動修復とクラッシュレポートの書き込みを、一時フォルダで点検する。"""
+    """設定ファイルの自動修復とクラッシュレポートの書き込みを、一時フォルダで点検する。
+
+    わざと壊した設定や例外を使うので、その警告やスタックトレースは表示しない
+    (点検の結果は report の行で示す。本物の問題と見分けがつかなくなるため)。
+    """
+    quiet = [logging.getLogger(name) for name in ("split.settings", "split.crash")]
+    for logger in quiet:
+        logger.disabled = True
+    try:
+        _selftest_resilience_checks(report)
+    finally:
+        for logger in quiet:
+            logger.disabled = False
+
+
+def _selftest_resilience_checks(report) -> None:
     import json
     import tempfile
 
