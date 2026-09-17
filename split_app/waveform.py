@@ -28,8 +28,8 @@ from typing import Optional, Tuple
 
 import numpy as np
 
-from . import ffmpeg_tools
-from .config import (WAVEFORM_BUCKETS, WAVEFORM_CACHE_DAYS,
+from . import ffmpeg_tools, watchdog
+from .config import (STREAM_HANG_TIMEOUT, WAVEFORM_BUCKETS, WAVEFORM_CACHE_DAYS,
                      WAVEFORM_CACHE_ITEMS, WAVEFORM_RATE, config_dir)
 
 # 読み出し単位。大きすぎると途中経過が粗くなり、小さすぎると
@@ -220,6 +220,9 @@ def extract(path: str, duration: float, buckets: int = WAVEFORM_BUCKETS,
         return None
     # 解析は再生より優先度を下げる (再生と CPU を奪い合わせない)
     ffmpeg_tools.lower_priority(proc)
+    # 固まったら止める。中止要求も監視スレッドが直接反映するので、
+    # 読み取りで待っている間に別の動画を開いても ffmpeg が残らない
+    watch = watchdog.watch(proc, "ffmpeg (波形)", STREAM_HANG_TIMEOUT, cancel_event=cancel)
 
     filled = 0            # 確定したバケット数
     last_emit = 0         # 最後に途中経過を流したときのバケット数
@@ -239,6 +242,7 @@ def extract(path: str, duration: float, buckets: int = WAVEFORM_BUCKETS,
             data = stream.read(_CHUNK_BYTES)
             if not data:
                 break
+            watch.beat()
             got_any = True
             # 奇数バイトで切れた場合に備えて偶数に丸める
             usable = len(data) - (len(data) % _SAMPLE_WIDTH)
@@ -269,6 +273,7 @@ def extract(path: str, duration: float, buckets: int = WAVEFORM_BUCKETS,
     except (OSError, ValueError):
         pass
     finally:
+        watch.close()
         try:
             if stream is not None:
                 stream.close()
@@ -276,7 +281,7 @@ def extract(path: str, duration: float, buckets: int = WAVEFORM_BUCKETS,
             pass
         ffmpeg_tools.terminate_process(proc)
 
-    if not got_any:
+    if watch.hung or not got_any:
         return None
     if cancel is not None and cancel.is_set():
         return None

@@ -34,15 +34,6 @@ def _silence_streams() -> None:
                 pass
 
 
-def _setup_logging(log_file: Path) -> None:
-    handlers = [logging.FileHandler(str(log_file), encoding="utf-8")]
-    logging.basicConfig(
-        level=logging.INFO,
-        format="%(asctime)s [%(levelname)s] %(name)s: %(message)s",
-        handlers=handlers,
-    )
-
-
 def _check_tk() -> tuple:
     """Tk が使えるかを調べる。(使える, メッセージ) を返す。
 
@@ -118,6 +109,115 @@ def _check_dependencies() -> list:
     return missing
 
 
+def _selftest_resilience(report) -> None:
+    """設定ファイルの自動修復とクラッシュレポートの書き込みを、一時フォルダで点検する。"""
+    import json
+    import tempfile
+
+    try:
+        from split_app import config
+
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "settings.json"
+            good = {"theme": "Dark", "volume": 0.5}
+            saved = config.save_settings(good, path) and config.save_settings(good, path)
+            path.write_text('{"theme": "Dark", "vol', encoding="utf-8")   # 書きかけで壊れた状態
+            restored = config.load_settings(path) == good
+            written_back = json.loads(path.read_text(encoding="utf-8")) == good
+        good_result = bool(saved and restored and written_back)
+        report("設定ファイルの自動修復", "壊れた設定をバックアップから復元" if good_result else
+               "saved={} restored={} written_back={}".format(saved, restored, written_back),
+               good_result)
+    except Exception as exc:
+        report("設定ファイルの自動修復", "使用不可: {}".format(exc), False)
+
+    try:
+        from split_app import logger as crash_log
+
+        with tempfile.TemporaryDirectory() as tmp:
+            target = Path(tmp) / "crash_report.log"
+            try:
+                raise RuntimeError("selftest")
+            except RuntimeError:
+                crash_log.report_exception(*sys.exc_info(), "セルフテスト", path=target)
+            text = target.read_text(encoding="utf-8") if target.exists() else ""
+        ok = "RuntimeError: selftest" in text and "Traceback" in text
+        report("クラッシュレポート", "書き込みを確認" if ok else "書き込めません", ok)
+        print("[ 情報 ] {:<22} {}".format("クラッシュレポートの場所", crash_log.crash_report_path()))
+    except Exception as exc:
+        report("クラッシュレポート", "使用不可: {}".format(exc), False)
+
+
+def _selftest_os_integration(report) -> None:
+    """二重起動の防止 / スリープ防止 / 通知 / タスクバー進捗を点検する。
+
+    通知は実際には出さず、使うコマンドがあるかだけを見る (点検のたびに
+    通知が飛ぶと煩わしいため)。Dock / タスクバーのアイコンも変えない。
+    """
+    import tempfile
+    import time
+    import tkinter
+
+    try:
+        from split_app.single_instance import SingleInstance
+
+        with tempfile.TemporaryDirectory() as tmp:
+            first, second = SingleInstance(Path(tmp)), SingleInstance(Path(tmp))
+            primary = first.acquire() and first.serve()
+            blocked = not second.acquire()
+            delivered = blocked and second.notify_existing(timeout=3.0)
+            message = None
+            for _ in range(40):
+                message = first.poll()
+                if message is not None:
+                    break
+                time.sleep(0.05)
+            first.close()
+            third = SingleInstance(Path(tmp))
+            released = third.acquire()
+            third.close()
+        good = bool(primary and blocked and delivered and released
+                    and message and message.get("action") == "activate")
+        report("二重起動の防止", "ロック・呼び出し・解放とも正常" if good else
+               "primary={} blocked={} delivered={} released={}".format(
+                   primary, blocked, delivered, released), good)
+    except Exception as exc:
+        report("二重起動の防止", "使用不可: {}".format(exc), False)
+
+    try:
+        from split_app.power import SleepInhibitor
+
+        inhibitor = SleepInhibitor()
+        if inhibitor.backend:
+            started = inhibitor.start("selftest")
+            inhibitor.stop()
+            report("スリープ防止", "{} で開始/解除".format(inhibitor.backend)
+                   if started else "{} を開始できません".format(inhibitor.backend), started)
+        else:
+            print("[ 情報 ] {:<22} {}".format("スリープ防止", "この OS では未対応"))
+    except Exception as exc:
+        report("スリープ防止", "使用不可: {}".format(exc), False)
+
+    from split_app import notifier
+
+    print("[ 情報 ] {:<22} {}".format(
+        "デスクトップ通知", notifier.backend_name() or "使えません (通知は出ません)"))
+
+    try:
+        from split_app.ui.taskbar import TaskbarProgress
+
+        root = tkinter.Tk()
+        root.withdraw()
+        try:
+            name = TaskbarProgress(root).backend_name
+        finally:
+            root.destroy()
+        print("[ 情報 ] {:<22} {}".format(
+            "タスクバー/Dock 進捗", name or "この OS では未対応"))
+    except Exception as exc:
+        print("[ 情報 ] {:<22} 使用不可: {}".format("タスクバー/Dock 進捗", exc))
+
+
 def _selftest(video: str = "") -> int:
     """GUI を出さずに動作環境を点検する。
 
@@ -153,6 +253,10 @@ def _selftest(video: str = "") -> int:
         inside = str(resource_dir()) in ffmpeg
         report("ffmpeg の出所", "同梱" if inside else "システム (PATH)")
         report("ffmpeg バージョン", ffmpeg_tools.ffmpeg_version()[:52])
+        encoders = ffmpeg_tools.detect_hardware_encoders(ffmpeg)
+        print("[ 情報 ] {:<22} {}".format(
+            "GPU エンコード", ", ".join(encoder.describe() for encoder in encoders)
+            or "なし (CPU で再エンコードします)"))
     probe = ffmpeg_tools.find_ffprobe()
     print("[ 情報 ] {:<22} {}".format(
         "ffprobe", probe or "なし (ffmpeg で代替します)"))
@@ -215,6 +319,10 @@ def _selftest(video: str = "") -> int:
     except Exception as exc:
         report("プロジェクト保存/復元", "使用不可: {}".format(exc), False)
 
+    # --- OS 連携 -------------------------------------------------------
+    _selftest_os_integration(report)
+    _selftest_resilience(report)
+
     if video:
         print("-" * 64)
         if not os.path.isfile(video):
@@ -266,6 +374,19 @@ def _selftest(video: str = "") -> int:
             report("切り出しテスト", "成功" if done else "失敗: {}".format(
                 worker.summary.failed), done)
 
+            # 再エンコード (GPU が使えれば GPU、駄目なら CPU に切り替わる)
+            settings = ffmpeg_tools.ExportSettings(stream_copy=False)
+            items = plan_exports(video, [Clip(0.0, end)], tmp, settings)
+            worker = Exporter(video, items, settings)
+            worker.start()
+            worker.join(timeout=120)
+            done = bool(worker.summary.succeeded)
+            used = ", ".join(worker.summary.encoders) or "-"
+            if worker.summary.hardware_fallback:
+                used += " (GPU で失敗して CPU に切り替え)"
+            report("再エンコードテスト", used if done else "失敗: {}".format(
+                worker.summary.failed), done)
+
     print("-" * 64)
     print("すべて正常です。" if ok else "問題が見つかりました。")
     return 0 if ok else 1
@@ -288,13 +409,41 @@ def main() -> int:
         print("{} {}".format(APP_NAME, APP_VERSION))
         return 0
 
+    from split_app import logger as crash_log
     from split_app.config import APP_NAME, log_path
 
     try:
-        _setup_logging(log_path())
+        crash_log.setup_logging(log_path())
     except OSError:
         pass
     log = logging.getLogger("split")
+
+    def _show_fatal(info) -> None:
+        """メインスレッドから例外が抜けてきたとき (UI のループは既に終わっている)。"""
+        _show_error(APP_NAME, "予期しないエラーのため {} を終了します。\n\n{}\n\n"
+                    "詳細はクラッシュレポートに記録しました:\n{}".format(
+                        APP_NAME, info.summary, info.report_path or "-"))
+
+    # 予期しない例外で黙って落ちないよう、できるだけ早く入れる
+    crash_log.install_crash_handlers(show_fatal=_show_fatal)
+
+    # 二重起動なら、起動中のウィンドウを前面に出してこのプロセスは終わる。
+    # Tk より先に判定するので、2 つ目のプロセスは GUI の準備をせずに済む。
+    from split_app import single_instance
+
+    instance = None
+    if not single_instance.multi_instance_allowed():
+        instance = single_instance.SingleInstance()
+        if not instance.acquire():
+            if instance.notify_existing():
+                log.info("already running: activated the existing window")
+                return 0
+            log.warning("already running but the existing instance did not respond")
+            _show_error(APP_NAME, "{} はすでに起動しています。\n\n"
+                        "起動中のウィンドウが応答しません。しばらく待つか、"
+                        "起動中の {} を終了してから開き直してください。".format(APP_NAME, APP_NAME))
+            return 1
+        instance.serve()
 
     # GUI を出す前に Tk を確認する (壊れた Tk でダイアログを出すと固まるため)
     tk_ok, tk_message = _check_tk()
@@ -322,26 +471,21 @@ def main() -> int:
     from split_app.ui.app import SplitApp
 
     try:
-        app = SplitApp()
-    except Exception as exc:  # 起動時の想定外エラーもダイアログで知らせる
-        log.exception("failed to start")
-        _show_error(APP_NAME, "起動に失敗しました。\n\n{}\n\n{}".format(
-            exc, traceback.format_exc(limit=3)))
+        app = SplitApp(instance=instance)
+    except Exception:  # 起動時の想定外エラーもダイアログで知らせる
+        info = crash_log.report_exception(*sys.exc_info(), "起動処理", fatal=True)
+        _show_error(APP_NAME, "起動に失敗しました。\n\n{}\n\n"
+                    "詳細はクラッシュレポートに記録しました:\n{}".format(
+                        info.summary, info.report_path or "-"))
         return 1
 
-    def _on_tk_error(exc_type, exc_value, exc_tb):
-        """イベントハンドラ内の例外でアプリを落とさない。"""
-        log.error("unhandled error", exc_info=(exc_type, exc_value, exc_tb))
-        try:
-            from tkinter import messagebox
-
-            messagebox.showerror(APP_NAME, "エラーが発生しました。\n\n{}".format(exc_value))
-        except Exception:
-            pass
-
-    app.report_callback_exception = _on_tk_error
+    # イベント処理中の例外は SplitApp 自身がクラッシュレポートと案内を出す
     log.info("%s started", APP_NAME)
-    app.mainloop()
+    try:
+        app.mainloop()
+    finally:
+        if instance is not None:
+            instance.close()
     log.info("%s exited", APP_NAME)
     return 0
 

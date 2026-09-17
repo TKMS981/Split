@@ -166,7 +166,10 @@ def _apply_design_tokens() -> None:
           button_color=COLORS["border"], button_hover_color=COLORS["text_dim"])
 
 
-_icon_photo_cache: list = []
+# ウィンドウアイコンの画像。Tk インタプリタ (ルートウィンドウ) ごとに 1 枚だけ持つ。
+# 以前はダイアログを開くたびに作ってリストへ足していたため、開いた回数だけ
+# 画像が溜まり続けていた。
+_ICON_ATTR = "_split_icon_photo"
 
 
 def apply_window_icon(window) -> None:
@@ -196,9 +199,14 @@ def apply_window_icon(window) -> None:
     try:      # ico を扱えない環境 (macOS / Linux) はビットマップで設定する
         from PIL import Image, ImageTk
 
-        photo = ImageTk.PhotoImage(
-            Image.open(str(png)).resize((64, 64), Image.LANCZOS), master=window)
-        _icon_photo_cache.append(photo)      # GC されると消えるので保持する
+        root = window._root()
+        photo = getattr(root, _ICON_ATTR, None)
+        if photo is None:
+            photo = ImageTk.PhotoImage(
+                Image.open(str(png)).resize((64, 64), Image.LANCZOS), master=root)
+            # Python 側の参照が消えると Tk の画像も消えるので、ルートに持たせる
+            # (ルートが破棄されれば一緒に解放される)
+            setattr(root, _ICON_ATTR, photo)
         window.iconphoto(True, photo)
     except Exception:
         pass
@@ -233,8 +241,8 @@ def setup_ttk_styles(root) -> None:
         foreground=color("text"),
         bordercolor=color("border"),
         borderwidth=0,
-        rowheight=30,
-        font=(MONO_FAMILY, 11),
+        rowheight=28,
+        font=(MONO_FAMILY, 10),
     )
     style.configure(
         "Split.Treeview.Heading",

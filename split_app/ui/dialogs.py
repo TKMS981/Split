@@ -2,6 +2,7 @@
 
 * PlaylistDialog …… フォルダ読み込み時にファイルの並びを確認・調整する
 * ExportResultDialog …… 書き出し結果のサマリと後片付け (フォルダを開く / ログ保存)
+* CrashDialog …… 予期しないエラーの案内 (続行 / 終了 / クラッシュレポートを開く)
 
 どちらも CTkToplevel なので、テーマ (ThemeManager) はメインウィンドウと
 共通のものが自動で適用される。
@@ -10,6 +11,8 @@
 from __future__ import annotations
 
 import os
+import subprocess
+import sys
 import time
 from tkinter import filedialog, messagebox, ttk
 from typing import Callable, List, Optional, Sequence
@@ -283,3 +286,86 @@ class ExportResultDialog(_ModalDialog):
             return
         messagebox.showinfo(APP_NAME, "ログを保存しました。\n{}".format(path),
                             parent=self)
+
+
+def open_with_system(path: str) -> bool:
+    """ファイルやフォルダを OS の既定のアプリで開く。開けたら True。"""
+    try:
+        if sys.platform == "darwin":
+            subprocess.Popen(["open", path], stdin=subprocess.DEVNULL)
+        elif sys.platform == "win32":
+            os.startfile(path)  # type: ignore[attr-defined]
+        else:
+            subprocess.Popen(["xdg-open", path], stdin=subprocess.DEVNULL)
+        return True
+    except OSError:
+        return False
+
+
+class CrashDialog(_ModalDialog):
+    """予期しないエラーの案内。
+
+    result は "continue" (続行) か "quit" (終了)。閉じるボタンは続行と同じ扱い。
+    表示に使う部品はできるだけ少なくしてある (壊れかけた状態でも出せるように)。
+    """
+
+    def __init__(self, parent, info) -> None:
+        super().__init__(parent, "{} - 予期しないエラー".format(APP_NAME), size=(600, 360))
+        self.result = "continue"
+        self._report = str(info.report_path) if info.report_path else ""
+
+        self.grid_columnconfigure(0, weight=1)
+        self.grid_rowconfigure(2, weight=1)
+        ctk.CTkLabel(self, text="予期しないエラーが発生しました", font=font(17, "bold"),
+                     text_color=COLORS["danger"], anchor="w").grid(
+            row=0, column=0, sticky="ew", padx=PAD_SECTION, pady=(18, 4))
+        ctk.CTkLabel(
+            self, font=font(12), text_color=COLORS["text"], anchor="w", justify="left",
+            wraplength=560,
+            text="作業はこのまま続けられます。動作がおかしいときは、プロジェクトを保存して"
+                 "から {} を再起動してください。".format(APP_NAME)).grid(
+            row=1, column=0, sticky="new", padx=PAD_SECTION, pady=(0, 8))
+
+        detail = "{}\n\n発生場所: {}".format(info.summary, info.where)
+        if self._report:
+            detail += "\n詳細はクラッシュレポートに記録しました:\n{}".format(self._report)
+        box = ctk.CTkTextbox(self, font=font(11), wrap="word",
+                             fg_color=COLORS["field"], text_color=COLORS["text"])
+        box.grid(row=2, column=0, sticky="nsew", padx=PAD_SECTION)
+        box.insert("1.0", detail)
+        box.configure(state="disabled")
+
+        foot = ctk.CTkFrame(self, fg_color="transparent")
+        foot.grid(row=3, column=0, sticky="ew", padx=PAD_SECTION, pady=16)
+        foot.grid_columnconfigure(1, weight=1)
+        report_button = ctk.CTkButton(
+            foot, text="レポートを開く", width=128, height=36, font=font(12),
+            fg_color=COLORS["panel"], hover_color=COLORS["hover"],
+            text_color=COLORS["text"], command=self._open_report)
+        report_button.grid(row=0, column=0)
+        if not self._report or not os.path.isfile(self._report):
+            report_button.configure(state="disabled")
+        ctk.CTkButton(foot, text="{} を終了".format(APP_NAME), width=120, height=36,
+                      font=font(12), fg_color=COLORS["danger"],
+                      hover_color=COLORS["danger_hover"],
+                      command=self._on_quit).grid(row=0, column=2, padx=(0, 9))
+        ctk.CTkButton(foot, text="続行", width=96, height=36, font=font(13, "bold"),
+                      command=self._on_continue).grid(row=0, column=3)
+        self.bind("<Return>", lambda _e: self._on_continue())
+
+    def _open_report(self) -> None:
+        if not open_with_system(self._report):
+            messagebox.showerror(APP_NAME, "レポートを開けませんでした。\n{}".format(self._report),
+                                 parent=self)
+
+    def _on_continue(self) -> None:
+        self.result = "continue"
+        self.destroy()
+
+    def _on_quit(self) -> None:
+        self.result = "quit"
+        self.destroy()
+
+    def _on_cancel(self) -> None:
+        self.result = "continue"
+        self.destroy()

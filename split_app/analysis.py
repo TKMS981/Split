@@ -10,13 +10,14 @@ import queue
 import re
 import subprocess
 import threading
-from typing import List, Optional, Tuple
+from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
+from typing import Callable, List, Optional, Sequence, Tuple
 
 import numpy as np
 from PIL import Image
 
 from . import ffmpeg_tools
-from .config import THUMBNAIL_COUNT, THUMBNAIL_HEIGHT
+from .config import THUMBNAIL_COUNT, THUMBNAIL_HEIGHT, THUMBNAIL_WORKERS
 
 
 def _hwaccel_args() -> List[str]:
@@ -181,11 +182,14 @@ class MediaAnalyzer:
     """読み込んだ動画に対してキーフレームとサムネイルを非同期に集める。
 
     UI 側は poll_event() を定期的に呼ぶだけでよい。
-    イベントは ("keyframes", [秒, ...]) / ("thumbnails", [Image, ...]) /
-    ("done", None) の形で届く。
+    イベントは ("keyframes", [秒, ...]) / ("thumbnails", [Image または None, ...]) /
+    ("done", None) の形で届く。サムネイルは常に分割数ぶんの長さで、
+    まだ届いていない (または取り出せなかった) 枠は None になる。
     """
 
-    def __init__(self) -> None:
+    def __init__(self, busy: Optional[Callable[[], bool]] = None) -> None:
+        # True を返す間はサムネイルを 1 枚ずつ取り出す (再生中など)
+        self._busy = busy
         self._events: "queue.Queue[Tuple[str, object]]" = queue.Queue()
         self._token = 0
         self._cancel = threading.Event()
@@ -253,36 +257,70 @@ class MediaAnalyzer:
             return
 
         thumb_size = _thumbnail_size(size[0], size[1], height)
-        images: List[Image.Image] = []
-        for index in range(count):
+        # 各区間の中央を代表フレームにする (先頭/末尾の黒フレームを避ける)
+        positions = [duration * (index + 0.5) / count for index in range(count)]
+        # 届いた順ではなく位置どおりに埋める (並列なので完了順はばらばら)
+        slots: List[Optional[Image.Image]] = [None] * count
+        workers = max(1, min(THUMBNAIL_WORKERS, count))
+
+        def grab(index: int) -> Tuple[int, Optional[Image.Image]]:
             if cancel.is_set():
-                return
-            # 各区間の中央を代表フレームにする (先頭/末尾の黒フレームを避ける)
-            position = duration * (index + 0.5) / count
-            image = grab_thumbnail(path, position, thumb_size)
-            if image is None:
-                continue
-            images.append(image)
-            # 数枚ごとに途中経過を流して、長尺でも帯が徐々に埋まるようにする
-            if len(images) % 5 == 0 and not cancel.is_set():
-                self._emit(token, ("thumbnails", list(images)))
+                return index, None
+            try:
+                return index, grab_thumbnail(path, positions[index], thumb_size)
+            except Exception:
+                return index, None   # 1 枚の失敗で帯全体を止めない
+
+        pool = ThreadPoolExecutor(max_workers=workers,
+                                  thread_name_prefix="split-thumbnail")
+        pending = list(range(count))
+        running: set = set()
+        finished = 0
+        try:
+            while pending or running:
+                if cancel.is_set():
+                    return
+                # 再生中は 1 枚ずつにする。並列で取り出すと再生側のデコードと
+                # 奪い合い、4K60 で破棄フレームが 11 → 20 に増えた (M5 で実測)。
+                # 止まっている間は並列で一気に作る。
+                limit = 1 if (self._busy is not None and self._busy()) else workers
+                while pending and len(running) < limit:
+                    running.add(pool.submit(grab, pending.pop(0)))
+                # 再生の開始/停止に追従できるよう、短い間隔で見直す
+                done, running = wait(running, timeout=0.1, return_when=FIRST_COMPLETED)
+                for future in done:
+                    index, image = future.result()
+                    slots[index] = image
+                    finished += 1
+                    # 並列数ぶん届くごとに途中経過を流して、帯が徐々に埋まるようにする
+                    if finished % workers == 0 and finished < count:
+                        self._emit(token, ("thumbnails", list(slots)))
+        finally:
+            # 動画を読み込み直したときは、まだ始まっていない取り出しを捨てる
+            pool.shutdown(wait=False, cancel_futures=True)
 
         if not cancel.is_set():
-            self._emit(token, ("thumbnails", images))
+            self._emit(token, ("thumbnails", slots))
             self._emit(token, ("done", None))
 
 
-def compose_filmstrip(images: List[Image.Image], width: int, height: int) -> Optional[Image.Image]:
+def compose_filmstrip(images: Sequence[Optional[Image.Image]], width: int,
+                      height: int) -> Optional[Image.Image]:
     """サムネイル群を指定サイズ 1 枚の帯画像に合成する。
 
     各スロットは中央クロップで埋めるため、横に引き伸ばされて歪むことがない。
+    None の枠 (未着・取り出し失敗) は透明にして、下のトラックの色を見せる。
     """
-    if not images or width <= 0 or height <= 0:
+    if not images or width <= 0 or height <= 0 or all(image is None for image in images):
         return None
 
     count = len(images)
-    strip = Image.new("RGB", (width, height), (0, 0, 0))
+    complete = all(image is not None for image in images)
+    strip = Image.new("RGB" if complete else "RGBA", (width, height),
+                      (0, 0, 0) if complete else (0, 0, 0, 0))
     for index, source in enumerate(images):
+        if source is None:
+            continue
         left = int(round(width * index / count))
         right = int(round(width * (index + 1) / count))
         slot_width = max(1, right - left)

@@ -16,6 +16,7 @@
 
 from __future__ import annotations
 
+import logging
 import queue
 import threading
 import time
@@ -28,6 +29,8 @@ from .config import (CATCHUP_COOLDOWN, CATCHUP_LEAD_DEFAULT,
                      CATCHUP_THRESHOLD)
 from .ffmpeg_tools import VideoInfo
 from .video_source import BaseVideoSource, open_video
+
+_log = logging.getLogger("split.player")
 
 try:  # 縮小は cv2 の方が速い。無ければ PIL で代替する。
     import cv2 as _cv2
@@ -157,15 +160,29 @@ class PlaybackEngine:
         return info
 
     def close(self) -> None:
+        """再生を止めてデコーダーを閉じる。UI スレッドを長く待たせない。
+
+        ffmpeg / OpenCV の読み取りが止まっていると、デコードスレッドは
+        戻ってこない。先に interrupt() で ffmpeg を止めて読み取りを戻し、
+        それでもスレッドが終わらなければ (OpenCV は外から止められない)
+        後片付けを別スレッドに任せて UI には先へ進んでもらう。
+        """
         self._playing = False
         self.audio.close()
         self._stop.set()
         thread, self._thread = self._thread, None
-        if thread is not None and thread.is_alive():
-            thread.join(timeout=2.0)
         source, self._source = self._source, None
         if source is not None:
-            source.close()
+            source.interrupt()
+        if thread is not None and thread.is_alive():
+            thread.join(timeout=2.0)
+        if source is not None:
+            if thread is not None and thread.is_alive():
+                _log.warning("デコードスレッドが応答しないため、後片付けを別スレッドで行います")
+                threading.Thread(target=source.close, name="split-decoder-close",
+                                 daemon=True).start()
+            else:
+                source.close()
         self._drain(self._frames)
         self._drain(self._events)
 
@@ -350,9 +367,13 @@ class PlaybackEngine:
                     frame = None
                 if frame is not None:
                     self._emit(frame)
+                elif source.stalled:
+                    self._report_stall(source)
+                frame = None
                 continue
 
             if not self._playing:
+                frame = image = None      # 一時停止中は最後のフレームを抱えない
                 time.sleep(0.008)
                 continue
 
@@ -363,7 +384,10 @@ class PlaybackEngine:
             if frame is None:
                 self._playing = False
                 self.audio.pause()
-                self._events.put(("eof", self._position))
+                if source.stalled:
+                    self._report_stall(source)
+                elif not self._stop.is_set():
+                    self._events.put(("eof", self._position))
                 continue
             self.decoded_frames += 1
             position = frame[0]
@@ -395,6 +419,16 @@ class PlaybackEngine:
             # (4) 待ち終わった瞬間にキューへ渡す
             self._publish(position, image)
             self._note_catchup_recovery()
+            # 次のフレームを読むまで原寸のフレームを抱えたままにしない
+            # (1080p で 6MB、プロキシ無しの 4K なら 25MB ある)
+            frame = image = None
+
+    def _report_stall(self, source) -> None:
+        """デコーダーの ffmpeg が固まって watchdog に止められたことを UI へ知らせる。"""
+        source.stalled = False
+        _log.warning("プレビューのデコーダーが応答しないため停止しました (位置 %.2f 秒)",
+                     self._position)
+        self._events.put(("stalled", self._position))
 
     def _set_anchor(self, position: float) -> None:
         """実時間クロックの基準点を更新する。"""

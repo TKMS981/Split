@@ -8,6 +8,7 @@ PyInstaller での同梱を簡単にすること。
 from __future__ import annotations
 
 import json
+import logging
 import os
 import re
 import shutil
@@ -17,11 +18,16 @@ import threading
 from collections import deque
 from dataclasses import dataclass, field, replace
 from pathlib import Path
-from typing import Callable, List, Optional, Sequence
+from typing import Callable, Dict, List, Optional, Sequence, Tuple
 
-from .config import (AUDIO_BOTH, AUDIO_ONLY_SPECS, AUDIO_VIDEO_ONLY, GIF_FPS,
+from . import watchdog
+from .config import (AUDIO_BOTH, AUDIO_ONLY_SPECS, AUDIO_VIDEO_ONLY,
+                     ENCODER_AUTO, ENCODER_CPU, ENCODER_CPU_LABEL,
+                     EXPORT_HANG_TIMEOUT, GIF_FPS,
                      GIF_WIDTH, PRESET_GIF, PRESET_HEIGHTS, PRESET_ORIGINAL,
                      SAME_AS_SOURCE, resource_dir)
+
+_log = logging.getLogger("split.ffmpeg")
 
 # Windows でコンソールウィンドウを一瞬も出さないためのフラグ。
 # subprocess.CREATE_NO_WINDOW は Windows の Python 3.7+ にのみ存在する。
@@ -29,6 +35,8 @@ IS_WINDOWS = sys.platform == "win32"
 _CREATE_NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0x08000000)
 
 _OUT_TIME_RE = re.compile(r"out_time=(\d+):(\d{2}):(\d{2}(?:\.\d+)?)")
+# -progress の中で「処理が進んだ」ことを表す項目 (watchdog の合図に使う)
+_HEARTBEAT_KEYS = ("out_time_us", "total_size", "frame")
 
 _MAC_FALLBACK_DIRS = ("/opt/homebrew/bin", "/usr/local/bin", "/usr/bin", "/opt/local/bin")
 
@@ -209,6 +217,7 @@ class VideoInfo:
     video_codec: str = ""
     audio_codec: str = ""
     has_audio: bool = False
+    audio_streams: int = 0          # 音声トラックの数
     audio_sample_rate: int = 0
     audio_channels: int = 0
     size_bytes: int = 0
@@ -298,6 +307,8 @@ def _probe_via_ffmpeg(path: str) -> Optional[VideoInfo]:
                     pass
             continue
         audio = _AUDIO_STREAM_RE.search(line)
+        if audio:
+            info.audio_streams += 1
         if audio and not info.audio_codec:
             info.audio_codec = audio.group(1)
             info.has_audio = True
@@ -359,7 +370,10 @@ def _probe_via_ffprobe(path: str) -> Optional[VideoInfo]:
                     info.duration = float(stream.get("duration") or 0.0)
                 except (TypeError, ValueError):
                     pass
-        elif kind == "audio" and not info.audio_codec:
+        elif kind == "audio":
+            info.audio_streams += 1
+            if info.audio_streams > 1:
+                continue            # 詳細は 1 本目の音声トラックから取る
             info.audio_codec = stream.get("codec_name", "")
             info.has_audio = True
             try:
@@ -374,17 +388,215 @@ def _probe_via_ffprobe(path: str) -> Optional[VideoInfo]:
 
 
 # --------------------------------------------------------------------------
+# 映像エンコーダー (H.264)
+# --------------------------------------------------------------------------
+
+# 画質固定モードを使えないエンコーダーは -b:v で指定する。値は出力の
+# 画素数で変わるので、コマンドを組み立てるときにこの印を置き換える。
+BITRATE_TOKEN = "{bitrate}"
+
+# 1 画素・1 秒あたりのビット数 (1080p で約 10Mbps)。VideoToolbox で
+# 1600x900 を 7.2Mbps にしたとき、SSIM が libx264 -crf 18 と同等以上だった。
+_BITS_PER_PIXEL = 5
+_DEFAULT_BITRATE = "10M"     # 出力の大きさが分からないとき
+
+
+@dataclass(frozen=True)
+class VideoEncoder:
+    """再エンコードに使う H.264 エンコーダー。"""
+
+    name: str                       # ffmpeg のエンコーダー名
+    vendor: str                     # ログに添える短い名前 (NVIDIA / Apple / CPU)
+    label: str                      # 選択肢に出す名前
+    pix_fmt: str                    # 渡す画素形式 (いずれも 8bit 4:2:0)
+    options: Tuple[str, ...] = ()   # 速度と画質のオプション
+    hardware: bool = True
+
+    def describe(self) -> str:
+        """ログ用の表記 (例: h264_nvenc (NVIDIA))。"""
+        return "{} ({})".format(self.name, self.vendor)
+
+    def video_args(self, output_size: Tuple[int, int] = (0, 0)) -> List[str]:
+        """-c:v 以降の映像エンコード引数。"""
+        options = [estimate_bitrate(*output_size) if token == BITRATE_TOKEN else token
+                   for token in self.options]
+        return ["-c:v", self.name] + options + ["-pix_fmt", self.pix_fmt]
+
+
+# ハードウェアで書き出せないときの受け皿。
+# -threads 0 (全コアを使う) は ffmpeg の既定値と同じだが、意図を明示しておく。
+# 付けても付けなくても出力は同一で、速度も変わらなかった (M5 で実測)。
+SOFTWARE_ENCODER = VideoEncoder(
+    name="libx264", vendor="CPU", label=ENCODER_CPU_LABEL, pix_fmt="yuv420p",
+    options=("-preset", "veryfast", "-crf", "18", "-threads", "0"), hardware=False)
+
+# ハードウェアエンコーダーの候補 (優先順)。
+#   (エンコーダー名, ベンダー, 表示名, 画素形式, オプションの候補)
+# オプションは先頭から試し書きし、最初に通ったものを使う。後ろほど古い
+# ドライバや機種でも通る無難な指定にしている。
+# qsv / amf は yuv420p を受け付けないので nv12 で渡す。
+_HARDWARE_CANDIDATES = (
+    ("h264_nvenc", "NVIDIA", "NVIDIA NVENC", "yuv420p", (
+        # CQP (量子化値固定)。レート制御を行わないぶん処理が軽い。
+        # -qp は P フレームの値で、I / B は ffmpeg の既定の係数で上下する
+        ("-preset", "p4", "-tune", "hq", "-rc", "constqp", "-qp", "21"),
+        # p1-p7 を知らない古いドライバ (NVENC SDK 10 未満) 向け
+        ("-preset", "fast", "-rc", "constqp", "-qp", "21"),
+    )),
+    ("h264_videotoolbox", "Apple", "Apple VideoToolbox", "yuv420p", (
+        # CQP。-qmin と -qmax を同じ値にすると QP が固定される (macOS 13 以降)。
+        # QP 26 は -q:v 65 と SSIM もサイズも一致し、libx264 -crf 18 と同等 (M5 で実測)。
+        # -q:v も残すのは、qmin/qmax を無視する OS でも画質指定を効かせるため
+        ("-allow_sw", "1", "-realtime", "0", "-q:v", "65", "-qmin", "26", "-qmax", "26"),
+        # -q:v (画質固定) だけ。Apple Silicon でのみ使える
+        ("-allow_sw", "1", "-realtime", "0", "-q:v", "65"),
+        # Intel Mac はビットレートで指定する
+        ("-allow_sw", "1", "-realtime", "0", "-b:v", BITRATE_TOKEN),
+    )),
+    ("h264_qsv", "Intel", "Intel Quick Sync (QSV)", "nv12", (
+        # -global_quality だけを指定すると ICQ (画質固定) になる
+        ("-preset", "veryfast", "-global_quality", "20"),
+        # ICQ に対応しないドライバ (Linux の一部など) 向け
+        ("-preset", "veryfast", "-b:v", BITRATE_TOKEN),
+    )),
+    ("h264_amf", "AMD", "AMD AMF", "nv12", (
+        ("-quality", "speed", "-rc", "cqp", "-qp_i", "18", "-qp_p", "20", "-qp_b", "22"),
+        ("-quality", "speed", "-b:v", BITRATE_TOKEN),
+    )),
+)
+
+# `ffmpeg -encoders` の 1 行 (例: " V....D h264_nvenc  NVIDIA NVENC H.264 encoder")
+_ENCODER_LINE_RE = re.compile(r"^\s*V[A-Z.]{5}\s+(\S+)", re.MULTILINE)
+
+_encoder_lock = threading.Lock()
+_encoder_cache: Dict[str, List[VideoEncoder]] = {}
+
+
+def estimate_bitrate(width: int, height: int) -> str:
+    """ビットレートで指定するエンコーダー向けの目標値。"""
+    if width <= 0 or height <= 0:
+        return _DEFAULT_BITRATE
+    return "{}k".format(max(1000, width * height * _BITS_PER_PIXEL // 1000))
+
+
+def hardware_encoder_label(name: str) -> str:
+    """エンコーダー名から表示名を引く (知らない名前ならそのまま返す)。"""
+    for candidate in _HARDWARE_CANDIDATES:
+        if candidate[0] == name:
+            return candidate[2]
+    return name
+
+
+def listed_encoders(ffmpeg: str) -> set:
+    """`ffmpeg -encoders` に載っている映像エンコーダー名。"""
+    try:
+        completed = run_hidden([ffmpeg, "-hide_banner", "-encoders"],
+                               stdout=subprocess.PIPE,
+                               stderr=subprocess.DEVNULL, timeout=15)
+    except (OSError, subprocess.SubprocessError):
+        return set()
+    return set(_ENCODER_LINE_RE.findall(completed.stdout.decode("utf-8", "replace")))
+
+
+def _try_encoder(ffmpeg: str, encoder: VideoEncoder) -> str:
+    """数フレームを試し書きする。通れば空文字、駄目なら理由を返す。"""
+    cmd = [ffmpeg, "-hide_banner", "-loglevel", "error", "-nostdin",
+           "-f", "lavfi", "-i", "color=c=black:s=1280x720:r=30:d=0.1"]
+    cmd += encoder.video_args((1280, 720)) + ["-an", "-f", "null", "-"]
+    try:
+        completed = run_hidden(cmd, stdout=subprocess.DEVNULL,
+                               stderr=subprocess.PIPE, timeout=20)
+    except (OSError, subprocess.SubprocessError) as exc:
+        return str(exc) or type(exc).__name__
+    if completed.returncode == 0:
+        return ""
+    lines = completed.stderr.decode("utf-8", "replace").strip().splitlines()
+    return lines[0] if lines else "code {}".format(completed.returncode)
+
+
+def detect_hardware_encoders(ffmpeg: Optional[str] = None,
+                             refresh: bool = False) -> List[VideoEncoder]:
+    """この PC で使えるハードウェア H.264 エンコーダーを優先順に返す。
+
+    `ffmpeg -encoders` に載っていても使えるとは限らない。Windows 向けの
+    配布版 ffmpeg は GPU の有無に関係なく nvenc / qsv / amf をすべて含むので、
+    一覧だけで選ぶと NVIDIA の無い PC でも h264_nvenc を選んで毎回失敗する。
+    そこで一覧にあるものだけ、数フレームの試し書きで初期化できるかを確かめる。
+
+    結果は ffmpeg ごとにキャッシュする。起動時の検出と書き出しの開始が
+    重なっても試し書きが二重に走らないよう、ロックで直列化している。
+    """
+    ffmpeg = ffmpeg or find_ffmpeg()
+    if not ffmpeg:
+        return []
+    with _encoder_lock:
+        if not refresh and ffmpeg in _encoder_cache:
+            return list(_encoder_cache[ffmpeg])
+
+        listed = listed_encoders(ffmpeg)
+        found: List[VideoEncoder] = []
+        for name, vendor, label, pix_fmt, variants in _HARDWARE_CANDIDATES:
+            if name not in listed:
+                continue
+            reason = ""
+            for options in variants:
+                encoder = VideoEncoder(name, vendor, label, pix_fmt, options)
+                reason = _try_encoder(ffmpeg, encoder)
+                if not reason:
+                    found.append(encoder)
+                    break
+            if reason:
+                _log.info("%s は ffmpeg に含まれていますが使用できません: %s",
+                          name, reason)
+        _encoder_cache[ffmpeg] = found
+
+    _log.info("H.264 ハードウェアエンコーダー: %s",
+              ", ".join(encoder.describe() for encoder in found) or "なし")
+    return list(found)
+
+
+def choose_video_encoder(preference: str, available: Sequence[VideoEncoder]
+                         ) -> Tuple[VideoEncoder, str]:
+    """設定と検出結果から、使うエンコーダーを決める (検出はしない)。
+
+    2 つ目の戻り値は、選択どおりにならなかったときの説明 (ログ用)。
+    """
+    if preference == ENCODER_CPU:
+        return SOFTWARE_ENCODER, ""
+    note = ""
+    if preference and preference != ENCODER_AUTO:
+        for encoder in available:
+            if encoder.name == preference:
+                return encoder, ""
+        # 別の PC から設定を引き継いだときなど。速さを優先して自動選択に倒す
+        note = "{} は使用できないため自動で選び直しました".format(
+            hardware_encoder_label(preference))
+    if available:
+        return available[0], note
+    return SOFTWARE_ENCODER, note or "ハードウェアエンコーダーが見つかりません"
+
+
+def resolve_video_encoder(preference: str, ffmpeg: Optional[str] = None
+                          ) -> Tuple[VideoEncoder, str]:
+    """必要なら検出したうえで、使うエンコーダーを決める。
+
+    初回の検出は試し書きを伴うため、UI スレッドからは呼ばないこと。
+    """
+    if preference == ENCODER_CPU:
+        return SOFTWARE_ENCODER, ""
+    return choose_video_encoder(preference, detect_hardware_encoders(ffmpeg))
+
+
+# --------------------------------------------------------------------------
 # 書き出し設定
 # --------------------------------------------------------------------------
 
-# 再エンコード時のコーデック (出力コンテナ別)
+# 再エンコード時のコーデック (出力コンテナ別)。
+# ここに無いコンテナは H.264 + AAC で、映像エンコーダーは VideoEncoder で選ぶ。
 _REENCODE_PRESETS = {
     ".webm": ["-c:v", "libvpx-vp9", "-crf", "30", "-b:v", "0", "-c:a", "libopus", "-b:a", "128k"],
-    "_default": [
-        "-c:v", "libx264", "-preset", "veryfast", "-crf", "18", "-pix_fmt", "yuv420p",
-        "-c:a", "aac", "-b:a", "192k",
-    ],
 }
+_H264_AUDIO_ARGS = ["-c:a", "aac", "-b:a", "192k"]
 
 # GIF は 2 パス相当の処理を 1 本のフィルタグラフで行う
 # (パレット生成 -> 適用)。元より大きくしないよう min() を使う。
@@ -452,6 +664,10 @@ class ExportSettings:
     audio_mode: str = AUDIO_BOTH
     video_preset: str = PRESET_ORIGINAL
     crop: Optional[CropRect] = None
+    # H.264 で再エンコードするときのエンコーダー (ENCODER_AUTO / ENCODER_CPU / 名前)
+    encoder: str = ENCODER_AUTO
+    # 元動画の大きさ。ビットレートで指定するエンコーダーの目安にだけ使う
+    frame_size: Tuple[int, int] = (0, 0)
 
     # ---- 判定 ----
     @property
@@ -484,6 +700,26 @@ class ExportSettings:
     @property
     def effective_stream_copy(self) -> bool:
         return self.stream_copy and not self.requires_reencode
+
+    @property
+    def output_size(self) -> Tuple[int, int]:
+        """再エンコード後の映像の大きさ (元の大きさが不明なら 0)。"""
+        width, height = self.frame_size
+        if self.has_crop:
+            width, height = self.crop.width, self.crop.height
+        target = self.scale_height
+        if target and 0 < target < height:
+            width, height = width * target // height, target
+        return width, height
+
+    def encodes_h264(self, ext: str) -> bool:
+        """ext へ書き出すとき、H.264 の再エンコードを行うか。
+
+        build_cut_command の分岐と対応させている。これが True のときだけ
+        エンコーダーの選択とハードウェア失敗時のやり直しが意味を持つ。
+        """
+        return (not (self.effective_stream_copy or self.audio_only or self.is_gif)
+                and ext.lower() not in _REENCODE_PRESETS)
 
     def output_extension(self, source_ext: str) -> str:
         """このモードでの出力拡張子を決める。"""
@@ -520,10 +756,12 @@ def build_cut_command(
     settings: Optional[ExportSettings] = None,
     ffmpeg: Optional[str] = None,
     stream_copy: Optional[bool] = None,
+    video_encoder: Optional[VideoEncoder] = None,
 ) -> List[str]:
     """1 区間を切り出す ffmpeg コマンドを組み立てる。
 
     settings で音声モード・解像度プリセットを指定する。
+    video_encoder は H.264 で再エンコードするときに使う (省略時は libx264)。
     stream_copy 引数は後方互換のために残している。
     """
     ffmpeg = ffmpeg or require_ffmpeg()
@@ -562,25 +800,146 @@ def build_cut_command(
         if settings.effective_stream_copy:
             cmd += ["-c", "copy", "-avoid_negative_ts", "make_zero"]
         else:
-            height = settings.scale_height
-            scale = None
-            if height:
-                # 元より大きくしない。-2 は偶数に丸めるため (H.264 の制約)
-                scale = "scale=w=-2:h=min({}\\,ih)".format(height)
-            chain = _filter_chain(settings, scale)
+            chain = _filter_chain(settings, _scale_filter(settings))
             if chain:
                 cmd += ["-vf", chain]
-            encoder = list(_REENCODE_PRESETS.get(ext, _REENCODE_PRESETS["_default"]))
-            if settings.video_only:
-                # 音声コーデック指定は不要なので取り除く
-                encoder = _strip_audio_args(encoder)
-            cmd += encoder
+            cmd += _encode_args(ext, settings, video_encoder,
+                                with_audio=not settings.video_only)
 
     if ext in (".mp4", ".mov", ".m4v"):
         cmd += ["-movflags", "+faststart"]
 
     cmd.append(dst)
     return cmd
+
+
+# 1 回の ffmpeg で結合するときに同時に開く入力の上限を決める画素数の予算。
+# 入力ごとにデコーダーのバッファを持つため、4K では 1 入力あたり約 90MB
+# 増える (4K x16 で 1.9GB、1080p x32 で 0.7GB。M5 で実測)。4K 8 本ぶん
+# (約 1.2GB) に収まるようにし、超えるときは区間ごとの方式に任せる。
+_JOIN_PIXEL_BUDGET = 8 * 3840 * 2160
+_JOIN_MAX_INPUTS = 64       # Windows のコマンドライン長 (32767 文字) にも余裕を残す
+
+
+def join_input_limit(width: int, height: int) -> int:
+    """1 回の結合で開いてよい入力の数 (解像度が不明なら 0 = 使わない)。"""
+    if width <= 0 or height <= 0:
+        return 0
+    return max(2, min(_JOIN_MAX_INPUTS, _JOIN_PIXEL_BUDGET // (width * height)))
+
+
+def single_pass_streams(infos: Sequence[Optional["VideoInfo"]],
+                        settings: "ExportSettings") -> Optional[Tuple[bool, bool]]:
+    """1 回の結合に使う (映像, 音声) の有無。使えない組み合わせなら None。
+
+    concat フィルタは全区間でストリームの数と映像の大きさが揃っている必要が
+    ある。音声トラックが複数ある素材も除外する。区間ごとの方式では連結時の
+    既定の選択 (チャンネル数の多いトラック) で 1 本が残り、1 本目を使う
+    こちらと結果が変わりうるため。
+    """
+    if not infos or any(info is None for info in infos):
+        return None
+    audio_counts = {info.audio_streams for info in infos}
+    if settings.audio_only:
+        return (False, True) if min(audio_counts) >= 1 else None
+    if any(not info.video_codec for info in infos):
+        return None
+    if len({(info.width, info.height) for info in infos}) != 1:
+        return None
+    if settings.is_gif or settings.video_only:
+        return True, False
+    if audio_counts == {0}:
+        return True, False
+    if audio_counts == {1}:
+        return True, True
+    return None     # 音声の有無が混在 / 複数トラック
+
+
+def build_join_command(
+    segments: Sequence[Tuple[str, float, float]],
+    dst: str,
+    settings: "ExportSettings",
+    with_video: bool,
+    with_audio: bool,
+    ffmpeg: Optional[str] = None,
+    video_encoder: Optional[VideoEncoder] = None,
+) -> List[str]:
+    """複数区間を 1 回の ffmpeg で切り出して繋ぐ (再エンコード専用)。
+
+    各区間を入力側シーク (-ss / -t) で開き、concat フィルタで繋いでから
+    1 回だけエンコードする。区間ごとに書き出して連結する方式と比べて、
+    中間ファイルを作らず、エンコーダーの初期化も 1 回で済む
+    (1080p 12 区間の VideoToolbox で 4.3 秒 → 2.4 秒)。
+    concat フィルタは区間ごとに映像と音声の長さを揃えて繋ぐため、
+    A/V のずれも小さい (実測で最大 70ms → 17ms)。
+
+    ffmpeg の標準入出力で MPEG-TS を繋ぐ方式も試したが、区間の継ぎ目で
+    DTS が逆行し、音ズレも最大 270ms に広がったため採用していない。
+    """
+    ffmpeg = ffmpeg or require_ffmpeg()
+    ext = os.path.splitext(dst)[1].lower()
+    count = len(segments)
+
+    cmd = [ffmpeg, "-hide_banner", "-loglevel", "error", "-nostdin", "-y"]
+    for path, start, end in segments:
+        cmd += ["-ss", "{:.3f}".format(max(0.0, start)),
+                "-t", "{:.3f}".format(max(0.0, end - start))]
+        cmd += input_args(path) + ["-i", path]
+
+    pads = "".join(
+        ("[{}:v:0]".format(index) if with_video else "")
+        + ("[{}:a:0]".format(index) if with_audio else "")
+        for index in range(count))
+    graph = "{}concat=n={}:v={}:a={}".format(
+        pads, count, int(with_video), int(with_audio))
+    graph += ("[vcat]" if with_video else "") + ("[acat]" if with_audio else "")
+
+    if settings.audio_only:
+        cmd += ["-filter_complex", graph, "-map", "[acat]"]
+        cmd += AUDIO_ONLY_SPECS[settings.audio_mode][1]
+    elif settings.is_gif:
+        # 全区間の大きさは揃っているので、クロップは連結後に 1 回だけ掛ければよい
+        chain = _filter_chain(settings, _GIF_FILTER.format(fps=GIF_FPS, width=GIF_WIDTH))
+        graph += ";[vcat]{}[vout]".format(chain)
+        cmd += ["-filter_complex", graph, "-map", "[vout]", "-loop", "0"]
+    else:
+        chain = _filter_chain(settings, _scale_filter(settings))
+        video_label = "[vcat]"
+        if chain:
+            graph += ";[vcat]{}[vout]".format(chain)
+            video_label = "[vout]"
+        cmd += ["-filter_complex", graph, "-map", video_label]
+        if with_audio:
+            cmd += ["-map", "[acat]"]
+        cmd += _encode_args(ext, settings, video_encoder, with_audio)
+
+    if ext in (".mp4", ".mov", ".m4v"):
+        cmd += ["-movflags", "+faststart"]
+    cmd.append(dst)
+    return cmd
+
+
+def _scale_filter(settings: "ExportSettings") -> Optional[str]:
+    """解像度プリセットの縮小フィルタ (元のままなら None)。"""
+    height = settings.scale_height
+    if not height:
+        return None
+    # 元より大きくしない。-2 は偶数に丸めるため (H.264 の制約)
+    return "scale=w=-2:h=min({}\\,ih)".format(height)
+
+
+def _encode_args(ext: str, settings: "ExportSettings",
+                 video_encoder: Optional[VideoEncoder], with_audio: bool) -> List[str]:
+    """再エンコードのコーデック指定 (映像 + 音声)。"""
+    if ext in _REENCODE_PRESETS:
+        args = list(_REENCODE_PRESETS[ext])
+    else:
+        args = (video_encoder or SOFTWARE_ENCODER).video_args(
+            settings.output_size) + _H264_AUDIO_ARGS
+    if not with_audio:
+        # 音声コーデック指定は不要なので取り除く
+        args = _strip_audio_args(args)
+    return args
 
 
 def _filter_chain(settings: "ExportSettings", tail: Optional[str] = None) -> str:
@@ -646,6 +1005,10 @@ class FFmpegResult:
     cancelled: bool = False
     log: str = ""
     command: Sequence[str] = field(default_factory=list)
+    # H.264 の再エンコードに使ったエンコーダー (describe() の表記。使っていなければ空)
+    encoder: str = ""
+    # 無応答のため watchdog が強制終了した
+    hung: bool = False
 
     @property
     def ok(self) -> bool:
@@ -657,11 +1020,16 @@ def run_ffmpeg(
     total_duration: float = 0.0,
     on_progress: Optional[Callable[[float], None]] = None,
     cancel_event: Optional[threading.Event] = None,
+    hang_timeout: Optional[float] = None,
 ) -> FFmpegResult:
     """ffmpeg を実行し、進捗 (0.0-1.0) を on_progress へ通知する。
 
     -progress pipe:1 の out_time を読み取って進捗率に変換する。
     cancel_event がセットされたらプロセスを停止する。
+
+    watchdog で監視し、進捗が hang_timeout 秒進まず CPU も使っていなければ
+    固まったとみなして強制終了する (result.hung)。中止も監視スレッドが
+    直接反映するので、ffmpeg が何も出力しなくなっていても効く。
     """
     full_cmd = list(cmd)
     # 出力ファイル名の直前に -progress を差し込む
@@ -694,12 +1062,21 @@ def run_ffmpeg(
     err_thread = threading.Thread(target=_drain_stderr, daemon=True)
     err_thread.start()
 
+    hang_timeout = hang_timeout or EXPORT_HANG_TIMEOUT
+    watch = watchdog.watch(proc, "ffmpeg", hang_timeout, cancel_event=cancel_event)
+    # ffmpeg は処理が止まっていても 0.5 秒ごとに同じ値の進捗を出し続けるので、
+    # 値が「変わった」ときだけを生きている合図にする
+    latest: dict = {}
     try:
         for line in proc.stdout:
             if cancel_event is not None and cancel_event.is_set():
                 result.cancelled = True
                 terminate_process(proc)
                 break
+            key, _, value = line.partition("=")
+            if key in _HEARTBEAT_KEYS and latest.get(key) != value:
+                latest[key] = value
+                watch.beat()
             if on_progress is None or total_duration <= 0:
                 continue
             match = _OUT_TIME_RE.search(line)
@@ -714,6 +1091,7 @@ def run_ffmpeg(
             proc.wait(timeout=15)
         except subprocess.TimeoutExpired:
             terminate_process(proc)
+        watch.close()
         err_thread.join(timeout=1.0)
         for stream in (proc.stdout, proc.stderr):
             try:
@@ -723,6 +1101,11 @@ def run_ffmpeg(
                 pass
 
     result.returncode = proc.returncode if proc.returncode is not None else -1
+    result.cancelled = result.cancelled or watch.cancelled
+    result.hung = watch.hung
+    if watch.hung:
+        log_tail.appendleft("ffmpeg が {:.0f} 秒以上応答しなかったため強制終了しました。".format(
+            hang_timeout))
     result.log = "\n".join(log_tail)
     if result.ok and on_progress is not None:
         on_progress(1.0)

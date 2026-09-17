@@ -29,8 +29,8 @@ from typing import Optional
 
 import numpy as np
 
-from . import ffmpeg_tools
-from .config import AUDIO_FALLBACK_RATES
+from . import ffmpeg_tools, watchdog
+from .config import AUDIO_FALLBACK_RATES, STREAM_HANG_TIMEOUT
 
 try:  # 音声は任意機能。無くてもアプリは動く。
     import miniaudio
@@ -87,6 +87,7 @@ class AudioTrack:
         self._generator = None
 
         self._proc = None
+        self._watch: Optional[watchdog.Watch] = None
         self._reader: Optional[threading.Thread] = None
         self._reader_stop = threading.Event()
         self._chunks: "queue.Queue[bytes]" = queue.Queue(maxsize=QUEUE_CHUNKS)
@@ -343,13 +344,19 @@ class AudioTrack:
         # 新しい位置の音は無音から立ち上げる (頭のプツッを防ぐ)
         self._level = 0.0
         self._reader_stop = threading.Event()
+        # 読み取り中だけ監視する (一時停止中はキューが満杯で読みに行かないのが正常)
+        self._watch = watchdog.watch(self._proc, "ffmpeg (音声)", STREAM_HANG_TIMEOUT,
+                                     armed=False)
         self._reader = threading.Thread(
-            target=self._read_loop, args=(self._proc, self._reader_stop),
+            target=self._read_loop, args=(self._proc, self._reader_stop, self._watch),
             name="split-audio-reader", daemon=True)
         self._reader.start()
 
     def _stop_stream(self) -> None:
         self._reader_stop.set()
+        watch, self._watch = self._watch, None
+        if watch is not None:
+            watch.close()
         proc, self._proc = self._proc, None
         if proc is not None:
             try:
@@ -364,7 +371,7 @@ class AudioTrack:
         self._drain_queue()
         self._residue = b""
 
-    def _read_loop(self, proc, stop: threading.Event) -> None:
+    def _read_loop(self, proc, stop: threading.Event, watch: "watchdog.Watch") -> None:
         """ffmpeg の出力を読み続けてキューに積む。"""
         stream = proc.stdout
         if stream is None:
@@ -372,7 +379,13 @@ class AudioTrack:
         got_any = False
         try:
             while not stop.is_set():
-                data = stream.read(CHUNK_BYTES)
+                with watch.armed():
+                    data = stream.read(CHUNK_BYTES)
+                if watch.hung and not stop.is_set():
+                    # 音声を諦めて映像だけ続ける (時計は実時間に切り替わる)
+                    self.available = False
+                    self.status = "音声のデコードが応答しないため停止しました"
+                    break
                 if not data:
                     break
                 got_any = True

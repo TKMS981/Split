@@ -12,10 +12,14 @@
 
 「複数クリップを 1 本に結合」も同じ仕組みで、全クリップの区間を順に並べた
 1 つの並びとして扱う。
+
+H.264 の再エンコードは、使えればハードウェアエンコーダー (GPU) で行う。
+失敗したら CPU (libx264) でやり直し、その書き出しの残りも CPU で続ける。
 """
 
 from __future__ import annotations
 
+import logging
 import os
 import queue
 import shutil
@@ -28,9 +32,11 @@ from typing import Callable, List, Optional, Sequence, Tuple
 from . import ffmpeg_tools
 from .clips import Clip, render_name, unique_path
 from .config import MERGE_SUFFIX, PRESET_ORIGINAL
-from .ffmpeg_tools import ExportSettings, FFmpegResult
+from .ffmpeg_tools import ExportSettings, FFmpegResult, VideoEncoder
 
 Segment = Tuple[str, float, float]
+
+_log = logging.getLogger("split.export")
 
 
 @dataclass
@@ -56,6 +62,10 @@ class ExportSummary:
     output_dir: str = ""
     merged: bool = False
     elapsed: float = 0.0
+    # H.264 の再エンコードで実際に使ったエンコーダー (使った順)
+    encoders: List[str] = field(default_factory=list)
+    # ハードウェアエンコードに失敗して CPU に切り替えたときの理由
+    hardware_fallback: str = ""
 
     @property
     def ok(self) -> bool:
@@ -129,7 +139,7 @@ def plan_merge(
 class Exporter(threading.Thread):
     """クリップを順に書き出すワーカースレッド。
 
-    UI へは poll_event() で ("progress"|"item"|"done", payload) を渡す。
+    UI へは poll_event() で ("progress"|"item"|"encoder"|"done", payload) を渡す。
     """
 
     def __init__(
@@ -152,6 +162,9 @@ class Exporter(threading.Thread):
         base_dir = merge_destination or (items[0].destination if items else "")
         self.summary = ExportSummary(output_dir=os.path.dirname(base_dir))
         self._started_at = 0.0
+        # 初めて再エンコードするときに決める (_video_encoder 参照)
+        self._encoder: Optional[VideoEncoder] = None
+        self._probed: dict = {}
 
     # ------------------------------------------------------------------
     def cancel(self) -> None:
@@ -178,16 +191,19 @@ class Exporter(threading.Thread):
         self.summary.merged = self.merging
         try:
             ffmpeg = ffmpeg_tools.require_ffmpeg()
+            if self.merging:
+                self._run_merge(ffmpeg)
+            else:
+                self._run_each(ffmpeg)
         except ffmpeg_tools.FFmpegNotFound as exc:
             self.summary.failed.append(("ffmpeg", str(exc)))
+        except Exception as exc:
+            # UI は done を受けてスリープ防止や進捗表示を片付けるので、
+            # 想定外の例外でもスレッドを黙って終わらせない
+            _log.exception("書き出し中に予期しないエラーが発生しました")
+            self.summary.failed.append(("書き出し", "予期しないエラー: {}".format(exc)))
+        finally:
             self._finish()
-            return
-
-        if self.merging:
-            self._run_merge(ffmpeg)
-        else:
-            self._run_each(ffmpeg)
-        self._finish()
 
     def _finish(self) -> None:
         self.summary.cancelled = self._cancel.is_set()
@@ -218,6 +234,7 @@ class Exporter(threading.Thread):
 
             if result.ok and self._written(item.destination):
                 self.summary.succeeded.append(item.destination)
+                self._record_encoder(result.encoder)
                 status, message = "ok", ""
             else:
                 message = result.log.strip() or \
@@ -256,6 +273,7 @@ class Exporter(threading.Thread):
             return
         if result.ok and self._written(destination):
             self.summary.succeeded.append(destination)
+            self._record_encoder(result.encoder)
             status, message = "ok", ""
         else:
             message = result.log.strip() or \
@@ -297,8 +315,10 @@ class Exporter(threading.Thread):
              label: str, on_progress) -> FFmpegResult:
         """1 区間を切り出す (失敗したら再エンコードで 1 度だけ再試行)。"""
         result = self._run_cut(ffmpeg, source, destination, start, end,
-                               settings, on_progress)
-        if (not result.ok and not self._cancel.is_set()
+                               settings, label, on_progress)
+        # 無応答で止めたときはやり直さない (ネットワークドライブの読み取りが
+        # 止まった場合など、同じ入力で再び固まって待ち時間が増えるだけなので)
+        if (not result.ok and not result.hung and not self._cancel.is_set()
                 and settings.effective_stream_copy
                 and self.allow_reencode_fallback):
             self._events.put(("item", {
@@ -306,28 +326,103 @@ class Exporter(threading.Thread):
             }))
             result = self._run_cut(ffmpeg, source, destination, start, end,
                                    replace(settings, stream_copy=False),
-                                   on_progress)
+                                   label, on_progress)
             if result.ok and label not in self.summary.reencoded:
                 self.summary.reencoded.append(label)
         return result
 
     def _run_cut(self, ffmpeg: str, source: str, destination: str,
                  start: float, end: float, settings: ExportSettings,
-                 on_progress) -> FFmpegResult:
+                 label: str, on_progress) -> FFmpegResult:
+        """1 回分の ffmpeg を実行する。
+
+        ハードウェアエンコードに失敗したら CPU で 1 度だけやり直す。
+        GPU のセッション数の上限や対応外の解像度 (VideoToolbox の H.264 は
+        8192x8192 を開けない) は、起動時の試し書きでは見抜けないため。
+        """
+        ext = os.path.splitext(destination)[1]
+        encoder = self._video_encoder(ffmpeg) if settings.encodes_h264(ext) else None
+        result = self._execute(ffmpeg, source, destination, start, end,
+                               settings, encoder, on_progress)
+
+        if (encoder is not None and encoder.hardware and not result.ok and not result.hung
+                and not result.cancelled and not self._cancel.is_set()):
+            head = result.log.strip().splitlines()
+            reason = head[0] if head else "code {}".format(result.returncode)
+            _log.warning("%s で失敗したため CPU に切り替えます: %s",
+                         encoder.describe(), reason)
+            if not self.summary.hardware_fallback:
+                self.summary.hardware_fallback = "{}: {}".format(
+                    encoder.describe(), reason)
+            # 同じ理由で次の項目も失敗しやすいので、この書き出しの間は CPU を使う
+            failed, encoder = encoder, self._use_encoder(ffmpeg_tools.SOFTWARE_ENCODER)
+            self._events.put(("item", {
+                "index": 0, "total": 1, "filename": label,
+                "status": "encoder_fallback", "failed": failed.describe(),
+                "encoder": encoder.describe(),
+            }))
+            result = self._execute(ffmpeg, source, destination, start, end,
+                                   settings, encoder, on_progress)
+
+        if encoder is not None:
+            result.encoder = encoder.describe()
+        return result
+
+    def _execute(self, ffmpeg: str, source: str, destination: str,
+                 start: float, end: float, settings: ExportSettings,
+                 encoder: Optional[VideoEncoder], on_progress) -> FFmpegResult:
         cmd = ffmpeg_tools.build_cut_command(
-            source, destination, start, end, settings=settings, ffmpeg=ffmpeg)
+            source, destination, start, end, settings=settings, ffmpeg=ffmpeg,
+            video_encoder=encoder)
         return ffmpeg_tools.run_ffmpeg(
             cmd, total_duration=max(0.0, end - start),
             on_progress=on_progress, cancel_event=self._cancel)
+
+    def _video_encoder(self, ffmpeg: str) -> VideoEncoder:
+        """H.264 の再エンコードに使うエンコーダー。
+
+        初めて必要になったときに決める。無劣化コピーだけで終わる書き出しを
+        GPU の検出 (試し書き) で待たせないため。
+        """
+        if self._encoder is None:
+            encoder, note = ffmpeg_tools.resolve_video_encoder(
+                self.settings.encoder, ffmpeg)
+            if note:
+                _log.info("%s", note)
+            self._use_encoder(encoder)
+            self._events.put(("encoder", {
+                "description": encoder.describe(), "hardware": encoder.hardware,
+            }))
+        return self._encoder
+
+    def _record_encoder(self, description: str) -> None:
+        """書き出しに成功したファイルのエンコーダーを結果へ記録する。"""
+        if description and description not in self.summary.encoders:
+            self.summary.encoders.append(description)
+
+    def _use_encoder(self, encoder: VideoEncoder) -> VideoEncoder:
+        self._encoder = encoder
+        _log.info("使用エンコーダー: %s", encoder.describe())
+        return encoder
 
     def _cut_join(self, ffmpeg: str, segments: Sequence[Segment],
                   destination: str, label: str, on_progress) -> FFmpegResult:
         """複数区間を切り出して 1 本に連結する。
 
+        再エンコードなら、まず 1 回の ffmpeg で全区間を処理する (中間ファイル
+        なし)。条件が合わない・失敗したときは、区間ごとに一時ファイルへ
+        書き出してから連結する従来の方式で行う。
+
         GIF は concat demuxer で繋げないので、いったん動画として繋いでから
         最後に GIF へ変換する。クロップは断片の時点で適用済みなので、
         変換時には外す。
         """
+        if not self.settings.effective_stream_copy:
+            result = self._join_single_pass(ffmpeg, segments, destination,
+                                            label, on_progress)
+            if result is not None:
+                return result
+
         gif = self.settings.is_gif
         segment_settings = replace(self.settings, video_preset=PRESET_ORIGINAL) \
             if gif else self.settings
@@ -336,29 +431,49 @@ class Exporter(threading.Thread):
         steps = len(segments) + 1 + (1 if gif else 0)
         temp_dir = tempfile.mkdtemp(prefix="split_join_")
         try:
-            produced: List[str] = []
-            total_duration = 0.0
-            for index, (path, start, end) in enumerate(segments):
+            produced = [os.path.join(temp_dir, "seg_{:04d}{}".format(index, segment_ext))
+                        for index in range(len(segments))]
+            total_duration = sum(max(0.0, end - start) for _, start, end in segments)
+            used = [""] * len(segments)     # 断片ごとの H.264 エンコーダー
+
+            def cut_piece(index: int) -> Optional[FFmpegResult]:
+                """index 番目の断片を作る。失敗・中断なら結果を返す。"""
                 if self._cancel.is_set():
                     return FFmpegResult(returncode=-1, cancelled=True)
+                path, start, end = segments[index]
                 self._events.put(("item", {
                     "index": index, "total": steps, "filename": label,
                     "status": "part", "part": index + 1, "parts": len(segments),
                 }))
-                piece = os.path.join(temp_dir,
-                                     "seg_{:04d}{}".format(index, segment_ext))
-                result = self._cut(ffmpeg, path, piece, start, end,
+                result = self._cut(ffmpeg, path, produced[index], start, end,
                                    segment_settings, label,
                                    self._sub_progress(on_progress, index, steps))
-                if not (result.ok and self._written(piece)):
-                    if result.cancelled or self._cancel.is_set():
-                        return result
-                    return FFmpegResult(
-                        returncode=result.returncode,
-                        log=result.log or "{} 番目の区間を切り出せませんでした。".format(
-                            index + 1))
-                produced.append(piece)
-                total_duration += max(0.0, end - start)
+                used[index] = result.encoder
+                if result.ok and self._written(produced[index]):
+                    return None
+                if result.cancelled or self._cancel.is_set():
+                    return result
+                return FFmpegResult(
+                    returncode=result.returncode,
+                    log=result.log or "{} 番目の区間を切り出せませんでした。".format(
+                        index + 1))
+
+            for index in range(len(segments)):
+                failure = cut_piece(index)
+                if failure is not None:
+                    return failure
+
+            # 途中でハードウェアから CPU に切り替わった場合は、先に作った断片も
+            # CPU で作り直す。-c copy での連結は「全断片が同じ設定」が前提だが、
+            # エンコーダーが違うと SPS/PPS や B フレームの有無 (VideoToolbox は
+            # 無し、libx264 は有り) が食い違う。ffmpeg と macOS の再生では
+            # 問題なかったものの、厳格なプレーヤーや機器で崩れないよう揃えておく。
+            current = self._encoder.describe() if self._encoder is not None else ""
+            for index in range(len(segments)):
+                if used[index] and used[index] != current:
+                    failure = cut_piece(index)
+                    if failure is not None:
+                        return failure
 
             self._events.put(("item", {
                 "index": len(segments), "total": steps, "filename": label,
@@ -385,9 +500,59 @@ class Exporter(threading.Thread):
                     cmd, total_duration=total_duration,
                     on_progress=self._sub_progress(on_progress, steps - 1, steps),
                     cancel_event=self._cancel)
+            # 断片はすべて current で揃っている (無劣化コピーなら空)
+            result.encoder = current if any(used) else ""
             return result
         finally:
             shutil.rmtree(temp_dir, ignore_errors=True)
+
+    def _join_single_pass(self, ffmpeg: str, segments: Sequence[Segment],
+                          destination: str, label: str,
+                          on_progress) -> Optional[FFmpegResult]:
+        """再エンコードの結合を 1 回の ffmpeg で行う (build_join_command 参照)。
+
+        使えない条件のとき、または失敗したときは None を返す。失敗時に
+        区間ごとの方式でやり直せば、GPU → CPU の切り替えなど従来の
+        安全策がそのまま効く。無劣化コピーは concat フィルタを通せない
+        (デコードが必要) ので対象外。
+        """
+        infos = [self._probe(path) for path in {path for path, _, _ in segments}]
+        streams = ffmpeg_tools.single_pass_streams(infos, self.settings)
+        if streams is None:
+            return None
+        width, height = (infos[0].width, infos[0].height) if streams[0] else (1, 1)
+        if len(segments) > ffmpeg_tools.join_input_limit(width, height):
+            return None
+
+        ext = os.path.splitext(destination)[1]
+        encoder = self._video_encoder(ffmpeg) if self.settings.encodes_h264(ext) else None
+        self._events.put(("item", {
+            "index": 0, "total": 1, "filename": label,
+            "status": "join", "parts": len(segments),
+        }))
+        cmd = ffmpeg_tools.build_join_command(
+            segments, destination, self.settings, with_video=streams[0],
+            with_audio=streams[1], ffmpeg=ffmpeg, video_encoder=encoder)
+        result = ffmpeg_tools.run_ffmpeg(
+            cmd, total_duration=sum(max(0.0, end - start) for _, start, end in segments),
+            on_progress=on_progress, cancel_event=self._cancel)
+
+        if result.cancelled or self._cancel.is_set() or result.hung:
+            return result           # 無応答は区間ごとの方式でやり直しても同じなので打ち切る
+        if result.ok and self._written(destination):
+            result.encoder = encoder.describe() if encoder is not None else ""
+            return result
+        head = result.log.strip().splitlines()
+        _log.warning("1 回での結合に失敗したため区間ごとに書き出します: %s",
+                     head[0] if head else "code {}".format(result.returncode))
+        self._cleanup(destination)
+        return None
+
+    def _probe(self, path: str) -> Optional[ffmpeg_tools.VideoInfo]:
+        """書き出し中に同じファイルを何度も調べないよう結果を覚えておく。"""
+        if path not in self._probed:
+            self._probed[path] = ffmpeg_tools.probe(path)
+        return self._probed[path]
 
     # ------------------------------------------------------------------
     def _progress_for(self, index: int, total: int) -> Callable[[float], None]:

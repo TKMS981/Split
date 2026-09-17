@@ -3,10 +3,14 @@
 from __future__ import annotations
 
 import json
+import logging
+import math
 import os
+import re
 import sys
+import time
 from pathlib import Path
-from typing import Optional
+from typing import Optional, Tuple
 
 APP_NAME = "Split"
 APP_VERSION = "1.0.0"
@@ -128,6 +132,16 @@ GIF_FPS = 12
 GIF_WIDTH = 480
 GIF_MAX_SECONDS = 30  # これを超えると警告する
 
+# 再エンコードの映像エンコーダー ------------------------------------------
+# 設定ファイルには表示名ではなくキーを保存する (表示名を変えても設定が
+# 壊れないように)。個別の GPU は ffmpeg のエンコーダー名 (h264_nvenc など)
+# をそのままキーにする。使える GPU は PC ごとに違うので、プロジェクト
+# ファイルには保存せずアプリの設定だけに持つ。
+ENCODER_AUTO = "auto"
+ENCODER_CPU = "cpu"
+ENCODER_AUTO_LABEL = "自動（推奨: ハードウェアアクセラレーション）"
+ENCODER_CPU_LABEL = "CPU（ソフトウェア）"
+
 # プレビューのデコード設定 ------------------------------------------------
 # 原寸がこの幅を超える動画は、ffmpeg 側で縮小してから受け取る
 # (プロキシデコード)。4K のフレームを Python 側で扱うとリサイズだけで
@@ -182,9 +196,22 @@ WAVEFORM_CACHE_DAYS = 30       # ディスクキャッシュの保持期間 (日
 # 解析まわり --------------------------------------------------------------
 THUMBNAIL_COUNT = 20      # フィルムストリップの分割数
 THUMBNAIL_HEIGHT = 54     # 抽出するサムネイルの高さ (px)
+# サムネイルを同時に取り出す数。ffmpeg を並べて起動するだけなのでスレッドで足りる。
+# 4 並列で 1080p H.264 は 3.6 倍、10 分の 4K HEVC 10bit は 2.5 倍速くなり、
+# それ以上はほとんど伸びなかった (M5 で実測)。コア数の少ない PC では半分までに
+# 抑える。再生中は 1 枚ずつに落とす (analysis.MediaAnalyzer 参照)。
+THUMBNAIL_WORKERS = max(2, min(4, (os.cpu_count() or 2) // 2))
 KEYFRAME_SNAP_TOLERANCE = 5.0   # これ以上離れたキーフレームには吸着しない (秒)
 
 MIN_CLIP_DURATION = 0.05  # これより短い範囲は書き出さない (秒)
+
+# 外部プロセスの無応答検知 (watchdog.py) ------------------------------------
+# 生きている合図 (進捗 / データ) がこの秒数途絶え、さらに CPU も使っていなければ
+# 固まったとみなして強制終了する (判定には追加で watchdog.CPU_WINDOW 秒かかる)。
+# 処理中の ffmpeg は出力が無くても CPU を使うので、重い処理を誤って止めない。
+EXPORT_HANG_TIMEOUT = 60.0    # 書き出し
+PREVIEW_HANG_TIMEOUT = 15.0   # プレビューのデコード (1 フレーム待ち)
+STREAM_HANG_TIMEOUT = 20.0    # 音声プレビュー・波形の読み取り
 
 # 確認再生 ----------------------------------------------------------------
 # In 点の手前 / Out 点の後ろを再生して、カット位置を耳と目で確かめるための値。
@@ -277,19 +304,217 @@ def log_path() -> Path:
     return config_dir() / "split.log"
 
 
-def load_settings() -> dict:
-    """設定を読む。壊れていても例外を出さず空の設定を返す。"""
-    try:
-        with open(settings_path(), "r", encoding="utf-8") as fh:
-            data = json.load(fh)
-        return data if isinstance(data, dict) else {}
-    except (OSError, ValueError):
-        return {}
+# ---------------------------------------------------------------------------
+# ユーザー設定 (settings.json) の読み書き
+# ---------------------------------------------------------------------------
+# 保存は「.bak に正常な今の内容を写す → 一時ファイルに書いて fsync → os.replace で
+# 差し替え」の順で行う。途中で電源が落ちても、settings.json は古い内容か新しい
+# 内容のどちらかで必ず完全な形になる。それでも壊れていた場合 (ディスクの不具合や
+# 手で編集した場合) は、起動時に .bak から自動で戻す。
+#
+# JSON として読めても値の型が違うと起動時に落ちる (例: volume が文字列だと
+# float() で ValueError)。既知の項目は型と値を確かめ、おかしいものだけ捨てて
+# 初期値に戻す。知らない項目 (新しい版の設定など) はそのまま残す。
+_settings_log = logging.getLogger("split.settings")
+
+BACKUP_SUFFIX = ".bak"
+CORRUPT_KEEP = 3            # 壊れていたファイルを調査用に残す数
+
+_BOOL = (bool,)
+_NUMBER = (int, float)
+_STR = (str,)
+SETTINGS_TYPES = {
+    "geometry": _STR, "mode": _STR, "output_dir": _STR, "container": _STR,
+    "stream_copy": _BOOL, "muted": _BOOL, "volume": _NUMBER, "snap_keyframes": _BOOL,
+    "audio_mode": _STR, "video_preset": _STR, "video_encoder": _STR, "theme": _STR,
+    "show_fps": _BOOL, "show_waveform": _BOOL, "name_template": _STR,
+    "merge_clips": _BOOL, "notify_export": _BOOL, "loop": _BOOL, "clip_sort": _STR,
+    "show_sidebar": _BOOL, "last_dir": _STR, "playlist_sort": _STR,
+}
+# 選択肢が決まっている項目 (この一覧に無い値は捨てる)
+SETTINGS_CHOICES = {
+    "theme": THEMES,
+    "container": OUTPUT_CONTAINERS,
+    "audio_mode": AUDIO_MODES,
+    "video_preset": VIDEO_PRESETS,
+}
+_GEOMETRY_RE = re.compile(r"^\d{2,5}x\d{2,5}([+-]-?\d{1,6}[+-]-?\d{1,6})?$")
+
+# 直近の読み込みで行った修復 (UI が起動時に知らせる)。無ければ空文字
+_last_recovery = ""
 
 
-def save_settings(data: dict) -> None:
+def settings_backup_path(path: Optional[Path] = None) -> Path:
+    path = path or settings_path()
+    return path.with_name(path.name + BACKUP_SUFFIX)
+
+
+def last_settings_recovery() -> str:
+    """直近の load_settings() で行った修復の説明 (何もしていなければ空文字)。"""
+    return _last_recovery
+
+
+def _read_settings_file(path: Path) -> Tuple[Optional[dict], str]:
+    """(内容, 問題) を返す。ファイルが無ければ (None, "")、正常なら (dict, "")。"""
     try:
-        with open(settings_path(), "w", encoding="utf-8") as fh:
-            json.dump(data, fh, ensure_ascii=False, indent=2)
+        raw = path.read_bytes()
+    except FileNotFoundError:
+        return None, ""
+    except OSError as exc:
+        return None, "読み込めません ({})".format(exc)
+    try:
+        data = json.loads(raw.decode("utf-8"))
+    except UnicodeDecodeError:
+        return None, "文字コードが壊れています"
+    except ValueError as exc:
+        return None, "JSON として読めません ({})".format(exc)
+    if not isinstance(data, dict):
+        return None, "中身が設定の形式 (オブジェクト) ではありません"
+    return data, ""
+
+
+def sanitize_settings(data: dict) -> Tuple[dict, list]:
+    """既知の項目の型と値を確かめる。(使える設定, 捨てた項目名) を返す。"""
+    clean, dropped = {}, []
+    for key, value in data.items():
+        expected = SETTINGS_TYPES.get(key)
+        if expected is None:
+            clean[key] = value              # 知らない項目は触らない
+            continue
+        valid = isinstance(value, expected)
+        if expected is _NUMBER:
+            # bool は int の一種なので明示的に弾く。NaN / 無限大も使えない
+            valid = valid and not isinstance(value, bool) and math.isfinite(value)
+            if valid and key == "volume":
+                value = min(1.0, max(0.0, float(value)))
+        if valid and key in SETTINGS_CHOICES:
+            valid = value in SETTINGS_CHOICES[key]
+        if valid and key == "geometry":
+            valid = bool(_GEOMETRY_RE.match(value))
+        if valid:
+            clean[key] = value
+        else:
+            dropped.append(key)
+    return clean, dropped
+
+
+def load_settings(path: Optional[Path] = None) -> dict:
+    """設定を読む。壊れていたら自動で直す。例外は出さず、必ず dict を返す。
+
+    1. settings.json が正常ならそれを使う
+    2. 壊れていたら調査用に別名で残し、settings.json.bak が正常ならそこから戻す
+    3. バックアップも使えなければ初期設定 (空の dict) で起動を続ける
+    いずれの場合も、既知の項目のうち型や値がおかしいものは初期値に戻す。
+    """
+    global _last_recovery
+    _last_recovery = ""
+    path = path or settings_path()
+    data, problem = _read_settings_file(path)
+    notes = []
+
+    if problem:
+        _settings_log.warning("設定ファイルが壊れています: %s (%s)", path, problem)
+        if _quarantine(path):
+            backup, backup_problem = _read_settings_file(settings_backup_path(path))
+            if backup is not None:
+                data = backup
+                try:
+                    _write_text_atomic(path, _dump(backup))
+                except OSError as exc:
+                    _settings_log.warning("バックアップを書き戻せません: %s", exc)
+                notes.append("設定ファイルが壊れていたため、バックアップから復元しました")
+                _settings_log.warning("設定を %s から復元しました",
+                                      settings_backup_path(path).name)
+            else:
+                notes.append("設定ファイルが壊れていたため、初期設定で起動しました")
+                _settings_log.warning("使えるバックアップが無いため初期設定で起動します (%s)",
+                                      backup_problem or "バックアップなし")
+        else:
+            notes.append("設定ファイルを読み込めないため、初期設定で起動しました")
+
+    clean, dropped = sanitize_settings(data or {})
+    if dropped:
+        notes.append("不正な値だった設定を初期値に戻しました ({})".format(", ".join(dropped)))
+        _settings_log.warning("不正な値の設定を初期値に戻しました: %s", ", ".join(dropped))
+    _last_recovery = "。".join(notes)
+    return clean
+
+
+def save_settings(data: dict, path: Optional[Path] = None) -> bool:
+    """設定を保存する。保存できたら True (失敗してもアプリは止めない)。
+
+    1. 先に JSON の文字列にする (変換できなければファイルには触らない)
+    2. いまの settings.json が正常なら .bak に写す (壊れたファイルで正常な
+       バックアップを上書きしない)
+    3. 一時ファイルに書いて fsync し、os.replace で一度に差し替える
+    """
+    path = path or settings_path()
+    try:
+        text = _dump(data)
+    except (TypeError, ValueError) as exc:
+        _settings_log.error("設定を保存できません (JSON に変換できない値): %s", exc)
+        return False
+    try:
+        current, problem = _read_settings_file(path)
+        if current is not None:
+            _write_text_atomic(settings_backup_path(path), path.read_text(encoding="utf-8"))
+        elif problem:
+            _settings_log.warning("壊れた設定ファイルはバックアップしません: %s", problem)
+        _write_text_atomic(path, text)
+        return True
+    except OSError as exc:
+        _settings_log.error("設定を保存できません: %s", exc)
+        return False
+
+
+def _dump(data: dict) -> str:
+    return json.dumps(data, ensure_ascii=False, indent=2, allow_nan=False)
+
+
+def _write_text_atomic(path: Path, text: str) -> None:
+    """一時ファイルに書いてから差し替える (書きかけの状態を残さない)。"""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    temp = path.with_name(path.name + ".tmp")
+    with open(temp, "w", encoding="utf-8", newline="\n") as handle:
+        handle.write(text)
+        handle.flush()
+        os.fsync(handle.fileno())
+    for attempt in range(5):
+        try:
+            os.replace(str(temp), str(path))
+            break
+        except PermissionError:
+            # Windows ではウイルス対策ソフトなどが一瞬ファイルを掴むことがある
+            if attempt == 4:
+                raise
+            time.sleep(0.05)
+    if os.name != "nt":
+        # 名前の付け替え自体もディスクに確定させる (電源断対策)
+        try:
+            fd = os.open(str(path.parent), os.O_RDONLY)
+            try:
+                os.fsync(fd)
+            finally:
+                os.close(fd)
+        except OSError:
+            pass
+
+
+def _quarantine(path: Path) -> bool:
+    """壊れた設定ファイルを別名で残す (調査用)。退避できたら True。"""
+    target = path.with_name("{}.corrupt-{}".format(path.name, time.strftime("%Y%m%d-%H%M%S")))
+    try:
+        os.replace(str(path), str(target))
+    except FileNotFoundError:
+        return True
+    except OSError as exc:
+        _settings_log.warning("壊れた設定ファイルを退避できません: %s", exc)
+        return False
+    # 古い退避ファイルは数を絞る
+    try:
+        olds = sorted(path.parent.glob(path.name + ".corrupt-*"))
+        for old in olds[:-CORRUPT_KEEP]:
+            old.unlink()
     except OSError:
-        pass  # 設定の保存失敗でアプリを止めない
+        pass
+    return True

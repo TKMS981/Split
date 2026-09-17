@@ -14,12 +14,12 @@ from typing import Optional, Tuple
 
 import numpy as np
 
-from . import ffmpeg_tools
+from . import ffmpeg_tools, watchdog
 
 # ffmpeg からの読み出しバッファ。小さいとパイプが詰まってデコードが止まる。
 PIPE_BUFFER_BYTES = 10 * 1024 * 1024
-from .config import (PROXY_MAX_HEIGHT, PROXY_MAX_WIDTH, PROXY_TRIGGER_WIDTH,
-                     PROXY_WIDTH_STEPS, hwaccel_mode)
+from .config import (PREVIEW_HANG_TIMEOUT, PROXY_MAX_HEIGHT, PROXY_MAX_WIDTH,
+                     PROXY_TRIGGER_WIDTH, PROXY_WIDTH_STEPS, hwaccel_mode)
 from .ffmpeg_tools import VideoInfo
 
 Frame = Tuple[float, "np.ndarray"]  # (再生位置[秒], RGB フレーム)
@@ -51,6 +51,8 @@ class BaseVideoSource:
         self.duration = 0.0
         self._position = 0.0
         self._lock = threading.RLock()
+        # 直前の read() が「デコーダーが応答しない」ために失敗したか (再生エンジンが見る)
+        self.stalled = False
 
     @property
     def position(self) -> float:
@@ -74,6 +76,9 @@ class BaseVideoSource:
         """指定位置へシークして 1 フレーム取得する。"""
         self.seek(seconds)
         return self.read()
+
+    def interrupt(self) -> None:
+        """読み取り中のスレッドを起こす (ロックを取らない)。閉じる直前に呼ぶ。"""
 
     def close(self) -> None:
         raise NotImplementedError
@@ -130,10 +135,19 @@ class CvVideoSource(BaseVideoSource):
         OpenCV のビルドによっては無視される (その場合もソフトデコードで
         普通に動く)。SPLIT_HWACCEL=off のときは要求しない。
         """
+        # 開く / 読むのが止まったままにならないようタイムアウトを付ける
+        # (OpenCV 4.6 以降の FFmpeg バックエンド。ネットワーク越しのファイル向け)
+        timeouts = []
+        for name in ("CAP_PROP_OPEN_TIMEOUT_MSEC", "CAP_PROP_READ_TIMEOUT_MSEC"):
+            if hasattr(cv2, name):
+                timeouts += [getattr(cv2, name), int(PREVIEW_HANG_TIMEOUT * 1000)]
+        attempts = []
         if ffmpeg_tools.available_hwaccel():
+            attempts.append([cv2.CAP_PROP_HW_ACCELERATION, cv2.VIDEO_ACCELERATION_ANY] + timeouts)
+        if timeouts:
+            attempts.append(timeouts)
+        for params in attempts:
             try:
-                params = [cv2.CAP_PROP_HW_ACCELERATION,
-                          cv2.VIDEO_ACCELERATION_ANY]
                 capture = cv2.VideoCapture(path, cv2.CAP_FFMPEG, params)
                 if capture.isOpened():
                     return capture
@@ -196,6 +210,9 @@ class FFmpegVideoSource(BaseVideoSource):
         self._frame_bytes = self.width * self.height * 3
         self._info = info
         self._proc: Optional[subprocess.Popen] = None
+        self._watch: Optional[watchdog.Watch] = None
+        # UI スレッドから頼まれたプロキシ解像度。デコードスレッドが次の読み取りで反映する
+        self._pending_size: Optional[Tuple[int, int]] = None
         self._segment_start = 0.0
         self._frames_in_segment = 0
 
@@ -225,11 +242,17 @@ class FFmpegVideoSource(BaseVideoSource):
         self._proc = ffmpeg_tools.popen_hidden(
             cmd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL,
             bufsize=PIPE_BUFFER_BYTES)
+        # 読み取り中だけ監視する (一時停止中はフレームを読まないのが正常なので)
+        self._watch = watchdog.watch(self._proc, "ffmpeg (プレビュー)",
+                                     PREVIEW_HANG_TIMEOUT, armed=False)
         self._segment_start = max(0.0, start)
         self._frames_in_segment = 0
 
     def _kill(self) -> None:
         proc, self._proc = self._proc, None
+        watch, self._watch = self._watch, None
+        if watch is not None:
+            watch.close()
         if proc is None:
             return
         try:
@@ -244,20 +267,23 @@ class FFmpegVideoSource(BaseVideoSource):
 
         変更した場合 True。ffmpeg を開き直す必要があるため、
         変更は段階が変わったときだけ行う。
+
+        UI スレッドから呼ばれるのでロックは取らない。デコードスレッドが
+        読み取り中にロックを持っていると、ffmpeg が遅い・固まったときに
+        ウィンドウのリサイズで UI まで止まってしまうため。実際の切り替えは
+        デコードスレッドが次の read() で行う。
         """
         if not self.proxy or display_width <= 0 or self._info is None:
             return False
         target = min(proxy_target_width(display_width), self.native_width)
-        if target == self.width:
+        current = self._pending_size or (self.width, self.height)
+        if target == current[0]:
             return False
 
         scale = target / float(self.native_width)
         width = max(2, int(self.native_width * scale) // 2 * 2)
         height = max(2, int(self.native_height * scale) // 2 * 2)
-        with self._lock:
-            self.width, self.height = width, height
-            self._frame_bytes = width * height * 3
-            self._kill()          # 次の read() で新しいサイズで開き直す
+        self._pending_size = (width, height)
         return True
 
     def seek(self, seconds: float) -> None:
@@ -267,12 +293,23 @@ class FFmpegVideoSource(BaseVideoSource):
 
     def read(self) -> Optional[Frame]:
         with self._lock:
+            pending, self._pending_size = self._pending_size, None
+            if pending is not None and pending != (self.width, self.height):
+                self.width, self.height = pending
+                self._frame_bytes = pending[0] * pending[1] * 3
+                self._kill()          # 新しいサイズで開き直す
             if self._proc is None:
                 self._spawn(self._position)
-            proc = self._proc
+            proc, watch = self._proc, self._watch
             if proc is None or proc.stdout is None:
                 return None
-            data = proc.stdout.read(self._frame_bytes)
+            self.stalled = False
+            if watch is not None:
+                with watch.armed():
+                    data = proc.stdout.read(self._frame_bytes)
+                self.stalled = watch.hung
+            else:
+                data = proc.stdout.read(self._frame_bytes)
             if not data or len(data) < self._frame_bytes:
                 self._kill()
                 return None
@@ -282,9 +319,28 @@ class FFmpegVideoSource(BaseVideoSource):
             frame = np.frombuffer(data, dtype=np.uint8).reshape(self.height, self.width, 3)
             return pos, frame
 
+    def interrupt(self) -> None:
+        """ffmpeg を止めて、読み取りで待っているスレッドを戻らせる。
+
+        ロックは取らない。読み取り中のスレッドがロックを持ったまま
+        ffmpeg を待っていると、close() がロックを待ち続けて UI ごと
+        固まるため (実際に再現した)。
+        """
+        proc = self._proc
+        if proc is not None:
+            try:
+                proc.kill()
+            except OSError:
+                pass
+
     def close(self) -> None:
-        with self._lock:
-            self._kill()
+        self.interrupt()
+        # interrupt で読み取りは戻るはずだが、念のため待ち時間に上限を付ける
+        if self._lock.acquire(timeout=5.0):
+            try:
+                self._kill()
+            finally:
+                self._lock.release()
 
 
 def proxy_target_width(display_width: int) -> int:

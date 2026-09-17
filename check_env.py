@@ -112,6 +112,19 @@ def main() -> int:
     except Exception as exc:
         line(WARN, "音声プレビュー: 確認できません ({})".format(exc))
 
+    # OS 連携 (無くても書き出しはできる)
+    try:
+        from split_app import notifier, power
+
+        backend = power.backend_name()
+        line(OK if backend else WARN,
+             "書き出し中のスリープ防止: {}".format(backend or "この OS では未対応"))
+        backend = notifier.backend_name()
+        line(OK if backend else WARN,
+             "デスクトップ通知: {}".format(backend or "使えるコマンドがありません"))
+    except Exception as exc:
+        line(WARN, "OS 連携: 確認できません ({})".format(exc))
+
     try:
         from split_app.config import (PROXY_MAX_HEIGHT, PROXY_MAX_WIDTH,
                                       PROXY_TRIGGER_WIDTH, hwaccel_mode)
@@ -149,6 +162,14 @@ def main() -> int:
             line(WARN, "キーフレーム解析 / スナップ: 使用できません (ffprobe が必要)")
         if path:
             line(OK, "フィルムストリップ生成: 利用可能 (ffmpeg)")
+            from split_app.ffmpeg_tools import detect_hardware_encoders
+
+            encoders = detect_hardware_encoders(path)
+            if encoders:
+                line(OK, "GPU エンコード: {}".format(
+                    ", ".join(encoder.describe() for encoder in encoders)))
+            else:
+                line(WARN, "GPU エンコード: 使用不可 (再エンコードは CPU の libx264 で行います)")
     except Exception as exc:
         line(NG, "ffmpeg の確認に失敗: {}".format(exc))
         problems += 1
