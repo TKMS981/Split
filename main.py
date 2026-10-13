@@ -240,7 +240,9 @@ def _selftest(video: str = "") -> int:
 
         Split.app/Contents/MacOS/Split --selftest [動画ファイル]
     """
+    import subprocess
     import tempfile
+    import time
 
     from split_app.config import APP_NAME, APP_VERSION, is_frozen, resource_dir
 
@@ -378,6 +380,82 @@ def _selftest(video: str = "") -> int:
             report("跨ぎ範囲の割り戻し", "{} 区間".format(len(spans)), len(spans) == 2)
         finally:
             chain.close()
+
+        # プレビュー用プロキシ: 同梱の ffmpeg で作れて、尺が元と揃うか。
+        # 解像度に関係なく試す (4K でなくても作り方の確認にはなる)
+        if info is not None:
+            from split_app import proxy as proxy_mod
+            from split_app.video_source import ProxyFileSource
+
+            with tempfile.TemporaryDirectory() as tmp:
+                out = os.path.join(tmp, "proxy.mp4")
+                started = time.monotonic()
+                result = ffmpeg_tools.run_ffmpeg(
+                    proxy_mod.build_command(ffmpeg_tools.require_ffmpeg(), video, out, info),
+                    total_duration=info.duration)
+                made = result.ok and proxy_mod._duration_matches(out, info.duration)
+                frame = None
+                if made:
+                    source = ProxyFileSource(out, info, proxy_mod.proxy_size(info.width, info.height))
+                    try:
+                        frame = source.frame_at(info.duration / 2)
+                    finally:
+                        source.close()
+                report("プレビュー用プロキシ", "{:.1f} 秒で作成・シーク可".format(
+                    time.monotonic() - started) if frame is not None
+                    else "作成できません (元ファイルでプレビューします)", frame is not None)
+
+        # 音声波形ピラミッド: 段が組めて、どの倍率でも同じ値の範囲で読めるか
+        if info is not None and info.has_audio:
+            from split_app import waveform as waveform_mod
+
+            pyramid = waveform_mod.extract(video, info.duration)
+            ok_wave = False
+            detail = "作成できません"
+            if pyramid is not None:
+                full, ready_full = pyramid.columns(0.0, pyramid.duration, 800)
+                half = pyramid.duration / 2
+                zoom, ready_zoom = pyramid.columns(half, min(pyramid.duration, half + 1.0), 800)
+                ok_wave = (ready_full == 800 and ready_zoom > 0
+                           and float(zoom.max()) <= float(full.max()) + 1e-6)
+                coarse = pyramid.bucket_seconds(pyramid.level_count - 1)
+                detail = "{} 段 (1 本 {:.0f}ms〜{})".format(
+                    pyramid.level_count, pyramid.bucket_seconds(0) * 1000,
+                    "{:.0f}ms".format(coarse * 1000) if coarse < 1 else "{:.1f}秒".format(coarse))
+            report("音声波形ピラミッド", detail, ok_wave)
+
+        # シーン検出: 色の切り替わる 3 秒の映像を作り、1 秒と 2 秒で見つかるか
+        from split_app.analysis import detect_scenes
+
+        with tempfile.TemporaryDirectory() as tmp:
+            sample = os.path.join(tmp, "scenes.mp4")
+            sources = []
+            for tint in ("red", "blue", "green"):
+                sources += ["-f", "lavfi", "-i",
+                            "color=c={}:s=320x180:r=25:d=1".format(tint)]
+            made = ffmpeg_tools.run_hidden(
+                [ffmpeg_tools.require_ffmpeg(), "-v", "error", "-y"] + sources + [
+                    "-filter_complex", "[0][1][2]concat=n=3:v=1:a=0",
+                    "-c:v", "mpeg4", "-q:v", "3", sample],
+                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=60)
+            scenes = detect_scenes(sample, 3.0) if made.returncode == 0 else None
+            found = scenes is not None and len(scenes) == 2 and \
+                abs(scenes[0] - 1.0) < 0.1 and abs(scenes[1] - 2.0) < 0.1
+            report("シーン検出", "{} か所 {}".format(
+                len(scenes), ", ".join("{:.2f}秒".format(v) for v in scenes))
+                if scenes is not None else "検出できません", found)
+
+        # 差分描画: 変わった矩形だけを正しく割り出せるか
+        import numpy as np
+        from split_app.player import changed_box
+
+        before = np.zeros((90, 160, 3), dtype=np.uint8)
+        after = before.copy()
+        after[40:44, 100:110] = 255
+        box = changed_box(before, after)
+        same = changed_box(before, before.copy())
+        report("差分描画", "変化 {} / 変化なし {}".format(box, same),
+               box == (96, 32, 112, 48) and same == ())
 
         with tempfile.TemporaryDirectory() as tmp:
             end = min(info.duration if info else 2.0, 2.0)

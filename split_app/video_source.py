@@ -191,6 +191,11 @@ class FFmpegVideoSource(BaseVideoSource):
     読み続けるだけなので十分に軽い。
     """
 
+    # 元ファイルを読むときは GPU でデコードし、ffmpeg 側で縮小する。
+    # 縮小済みのプロキシファイル (ProxyFileSource) はどちらも要らない。
+    use_hwaccel = True
+    scale_in_ffmpeg = True
+
     def __init__(self, path: str, info: Optional[VideoInfo],
                  proxy_size: Optional[Tuple[int, int]] = None) -> None:
         super().__init__(path)
@@ -222,13 +227,14 @@ class FFmpegVideoSource(BaseVideoSource):
 
         # ハードウェアデコード (-i より前に置く必要がある)。
         # ffmpeg が対応していない種類は自動的に外れる。
-        cmd += ffmpeg_tools.hwaccel_args()
+        if self.use_hwaccel:
+            cmd += ffmpeg_tools.hwaccel_args()
 
         cmd += ["-ss", "{:.3f}".format(max(0.0, start))]
         # 連結プレイリストは concat demuxer として開く
         cmd += ffmpeg_tools.input_args(self.path) + ["-i", self.path]
 
-        if self.proxy:
+        if self.proxy and self.scale_in_ffmpeg:
             # 縮小を ffmpeg 側で行う (プロキシデコード)。
             # 4K のフレームを Python まで運ぶと転送とリサイズだけで
             # 60fps に間に合わなくなる。bicubic は品質と速度の釣り合いが良い。
@@ -341,6 +347,30 @@ class FFmpegVideoSource(BaseVideoSource):
                 self._kill()
             finally:
                 self._lock.release()
+
+
+class ProxyFileSource(FFmpegVideoSource):
+    """事前に作った低解像度のプロキシファイル (proxy.py) を読む。
+
+    中身は 720p・キーフレーム間隔 0.25 秒の H.264 なので、シーク直後の
+    1 枚が速く出る。小さいので GPU デコードは使わない (起動の手間のほうが
+    大きい)。native_width/height には元動画の解像度を入れておくので、
+    クロップ枠などの座標計算は元動画のまま変わらない。
+    """
+
+    use_hwaccel = False
+    scale_in_ffmpeg = False
+
+    def __init__(self, path: str, original: VideoInfo,
+                 size: Tuple[int, int]) -> None:
+        info = VideoInfo(path=path, duration=original.duration,
+                         width=size[0], height=size[1], fps=original.fps)
+        super().__init__(path, info, proxy_size=None)
+        self.native_width, self.native_height = original.width, original.height
+        self.proxy = True
+
+    def update_proxy_size(self, display_width: int) -> bool:
+        return False      # 大きさはファイルで決まっている
 
 
 def proxy_target_width(display_width: int) -> int:

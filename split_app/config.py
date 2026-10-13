@@ -89,6 +89,7 @@ COLORS = {
     "wave_bg":      ("#e6e9f0", "#17181d"),
     "wave":         ("#b0b7c4", "#4c5160"),
     "wave_active":  ("#007aff", "#0a84ff"),
+    "scene":        ("#d9480f", "#ff922b"),
 }
 
 # 色付きボタンの上に載せる文字色。
@@ -150,6 +151,17 @@ PROXY_TRIGGER_WIDTH = 1920
 PROXY_MAX_WIDTH = 1920
 PROXY_MAX_HEIGHT = 1080
 
+# プレビュー用プロキシファイル (proxy.py) ----------------------------------
+# 原寸がフル HD を超える動画は、裏で 720p の軽い H.264 を作り、できしだい
+# プレビュー (再生・シーク・スクラブ) をそちらへ切り替える。4K60 HEVC の
+# シークは 1 回 250-390ms かかるが、プロキシなら 13ms 前後 (M5 で実測)。
+# 書き出し・キーフレーム・波形は常に元ファイルを使う。
+PROXY_FILE_TRIGGER_PIXELS = 1920 * 1080   # これを超える画素数の動画で作る
+PROXY_FILE_MAX_WIDTH = 1280
+PROXY_FILE_MAX_HEIGHT = 720
+PROXY_FILE_GOP_SECONDS = 0.25     # キーフレーム間隔 (短いほどシークが速い)
+PROXY_CACHE_LIMIT_BYTES = 20 * 1024 ** 3   # キャッシュ全体の上限 (古い順に消す)
+
 # プロキシの横幅の候補。プレビュー領域の広さに応じてこの中から選ぶ。
 # 段階を設けているのは、ウィンドウを少し動かすたびに ffmpeg を
 # 起動し直さないようにするため。
@@ -183,10 +195,13 @@ def hwaccel_mode() -> str:
 AUDIO_FALLBACK_RATES = (48000, 44100)
 
 # 音声波形 ----------------------------------------------------------------
-# 波形は「表示用の縦線 1 本あたり 1 ピーク」まで間引いて保持する。
-# 1400 本あれば 4K ディスプレイの全画面幅でも足りるうえ、2 時間の動画でも
-# メモリは 11KB 程度にしかならない。
-WAVEFORM_BUCKETS = 1400
+# 波形は解像度の違う何段かの「ピラミッド」で持つ (waveform.WaveformPyramid)。
+# 最も細かい段は 5ms ごと (1 秒 200 本) のピークで、上の段ほど 4 本ずつ
+# まとめて粗くなる。タイムラインをどこまで拡大しても、1 列あたり数本を
+# 読むだけで描ける。値は 0-255 の 1 バイトで持つので、1 時間で約 0.96MB。
+WAVEFORM_BASE_RATE = 200       # 最も細かい段の 1 秒あたりの本数
+WAVEFORM_LEVEL_FACTOR = 4      # 1 段上がるごとに何本をまとめるか
+WAVEFORM_TOP_BUCKETS = 2048    # 最も粗い段がこの本数以下になるまで段を重ねる
 # 解析用にリサンプルするレート。ピーク検出が目的なので音質は要らない。
 # 低いほど ffmpeg からの転送量が減る (8kHz モノラルで 1 時間 = 約 57MB)。
 WAVEFORM_RATE = 8000
@@ -216,6 +231,13 @@ STREAM_HANG_TIMEOUT = 20.0    # 音声プレビュー・波形の読み取り
 # ffprobe と ffmpeg による代替の解析を合わせた持ち時間で、超えたファイルは
 # 壊れているとみなして飛ばす。巨大ファイルでも通常は数秒以内に終わる。
 PROBE_TIMEOUT = 20.0
+
+# シーンチェンジ検出 (analysis.detect_scenes) -------------------------------
+# ffmpeg の select=gt(scene,閾値) を使う。0.4 は一般的な既定値で、カット
+# 編集された素材の切り替わりはほぼ拾い、手ぶれ程度では反応しない。
+SCENE_THRESHOLD = 0.4
+SCENE_MIN_GAP = 0.5        # これより近い切り替わりは 1 つにまとめる (秒)
+SCENE_ANALYSIS_WIDTH = 320  # 判定用に縮小する幅 (大きくしても精度はほぼ同じ)
 
 # 確認再生 ----------------------------------------------------------------
 # In 点の手前 / Out 点の後ろを再生して、カット位置を耳と目で確かめるための値。
@@ -334,6 +356,7 @@ SETTINGS_TYPES = {
     "show_fps": _BOOL, "show_waveform": _BOOL, "name_template": _STR,
     "merge_clips": _BOOL, "notify_export": _BOOL, "loop": _BOOL, "clip_sort": _STR,
     "show_sidebar": _BOOL, "last_dir": _STR, "playlist_sort": _STR,
+    "proxy_preview": _BOOL, "detect_scenes": _BOOL,
 }
 # 選択肢が決まっている項目 (この一覧に無い値は捨てる)
 SETTINGS_CHOICES = {

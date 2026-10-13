@@ -162,6 +162,20 @@ def main() -> int:
             line(WARN, "キーフレーム解析 / スナップ: 使用できません (ffprobe が必要)")
         if path:
             line(OK, "フィルムストリップ生成: 利用可能 (ffmpeg)")
+            from split_app.ffmpeg_tools import listed_encoders, listed_filters
+
+            filters = listed_filters(path)
+            missing = sorted({"scale", "select", "showinfo"} - filters)
+            if missing:
+                line(WARN, "シーン検出: 使用できません (ffmpeg に {} がありません)".format(
+                    ", ".join(missing)))
+            else:
+                line(OK, "シーン検出: 利用可能 (select=gt(scene) + showinfo)")
+            if "libx264" in listed_encoders(path):
+                line(OK, "プレビュー用プロキシ: 利用可能 (libx264)")
+            else:
+                line(WARN, "プレビュー用プロキシ: libx264 が無いため mpeg4 で作ります")
+            line(OK, "音声波形ピラミッド: 利用可能 (5ms / 4 倍ずつの段)")
             from split_app.ffmpeg_tools import detect_hardware_encoders
 
             encoders = detect_hardware_encoders(path)

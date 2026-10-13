@@ -1,14 +1,20 @@
-"""音声波形の抽出。
+"""音声波形の抽出と、ズーム描画用の階層キャッシュ (波形ピラミッド)。
 
-ffmpeg から モノラル 8kHz の PCM をストリーミングで受け取り、表示に必要な
-「縦線 1 本ぶんのピーク値」だけに間引いて保持する。
+ffmpeg から モノラル 8kHz の PCM をストリーミングで受け取り、5ms ごとの
+ピークへ畳み込んで保持する。その上に「4 本を 1 本にまとめた段」を重ねた
+ピラミッドを、読みながら少しずつ組み上げる。
 
-* 全サンプルをメモリに置かない。読みながらバケットへ畳み込むので、
-  2 時間の動画でも常時使うメモリは数十 KB で済む。
-* 生成は必ずワーカースレッドで行い、途中経過を随時流す。長尺動画でも
-  UI が固まらず、波形が左から順に埋まっていく。
-* 結果はメモリとディスクの両方にキャッシュする。同じ動画を開き直したとき
-  (テーマ変更や表示 ON/OFF の切り替えを含む) は ffmpeg を起動しない。
+* タイムラインがどの倍率でも、表示 1 列に対して 1-4 本ぶんの段を
+  対数 1 回で選び、その段から数本ずつ読むだけで描ける。拡大・縮小のたびに
+  元のピークを走査し直さない (計算量は表示の列数だけで決まり、動画の
+  長さにもズーム倍率にもよらない)。
+* 全サンプルをメモリに置かない。値は 0-255 の 1 バイトで持つので、
+  1 時間の動画でも全段合わせて約 1.3MB。
+* 生成は必ずワーカースレッドで行う。途中経過は同じオブジェクトを渡し、
+  確定した本数 (filled) だけを伸ばしていくので、通知のたびの複製も無い。
+* 完成したピラミッドは全段まとめてメモリとディスクにキャッシュする。
+  同じ動画を開き直したとき (テーマ変更や表示切り替えを含む) は ffmpeg を
+  起動しない。
 
 外部プロセスの起動は ffmpeg_tools 経由なので、Windows でもコンソールは
 一切表示されない。
@@ -17,20 +23,21 @@ ffmpeg から モノラル 8kHz の PCM をストリーミングで受け取り�
 from __future__ import annotations
 
 import hashlib
+import math
 import os
 import queue
 import subprocess
 import threading
 import time
 from collections import OrderedDict
-from dataclasses import dataclass
-from typing import Optional, Tuple
+from typing import List, Optional, Tuple
 
 import numpy as np
 
 from . import ffmpeg_tools, watchdog
-from .config import (STREAM_HANG_TIMEOUT, WAVEFORM_BUCKETS, WAVEFORM_CACHE_DAYS,
-                     WAVEFORM_CACHE_ITEMS, WAVEFORM_RATE, config_dir)
+from .config import (STREAM_HANG_TIMEOUT, WAVEFORM_BASE_RATE, WAVEFORM_CACHE_DAYS,
+                     WAVEFORM_CACHE_ITEMS, WAVEFORM_LEVEL_FACTOR, WAVEFORM_RATE,
+                     WAVEFORM_TOP_BUCKETS, config_dir)
 
 # 読み出し単位。大きすぎると途中経過が粗くなり、小さすぎると
 # システムコールが増える。
@@ -38,34 +45,83 @@ _CHUNK_BYTES = 1 << 16          # 64KB (= 8kHz モノラルで約 4 秒)
 _SAMPLE_WIDTH = 2               # s16le
 _FULL_SCALE = 32768.0
 
-# 何バケット進むごとに途中経過を流すか
-_EMIT_EVERY = 24
+# 途中経過を流す間隔 (秒)
+_EMIT_INTERVAL = 0.25
+
+# キャッシュの形式。作り方を変えたら上げる (古い形式は読まない)
+_CACHE_VERSION = "pyr1"
 
 
-@dataclass
-class Waveform:
-    """表示用に間引いた波形。
+# ---------------------------------------------------------------------------
+# 波形ピラミッド
+# ---------------------------------------------------------------------------
+class WaveformPyramid:
+    """解像度の違う何段かのピーク列。
 
-    peaks は 0.0-1.0 の振幅で、先頭から filled 個だけが確定済み。
-    解析中はここが少しずつ伸びていく。
+    levels[0] が最も細かい段 (1 本 = 1/base_rate 秒)。levels[k] の 1 本は
+    levels[k-1] の factor 本の最大値。値は 0-255 (255 = フルスケール)。
+    filled[k] は levels[k] のうち確定済みの本数で、解析中は少しずつ伸びる。
+
+    書き込みは解析スレッドの 1 本だけ、読み出しは UI スレッドから行う。
+    配列は確保し直すとき以外は差し替えず、filled より後ろしか書き換えない
+    ので、UI は filled の範囲を読む限りロック無しで安全に読める。
     """
 
-    peaks: np.ndarray
-    filled: int
-    duration: float
+    def __init__(self, duration: float, base_rate: float = WAVEFORM_BASE_RATE,
+                 factor: int = WAVEFORM_LEVEL_FACTOR,
+                 top_buckets: int = WAVEFORM_TOP_BUCKETS) -> None:
+        self.duration = max(0.0, float(duration))
+        self.base_rate = float(base_rate)
+        self.factor = max(2, int(factor))
+        self.top_buckets = max(1, int(top_buckets))
+        expected = max(1, int(math.ceil(self.duration * self.base_rate)))
+        self.levels: List[np.ndarray] = []
+        self.filled: List[int] = []
+        self._allocate(expected)          # levels / filled を作る
+        self._peak = 0                    # これまでの最大値 (表示倍率の計算用)
+        self.complete = False
+
+    # ------------------------------------------------------------------
+    def _allocate(self, base_count: int) -> None:
+        """base_count 本ぶんの段を確保する (既存の内容は引き継ぐ)。"""
+        sizes = [base_count]
+        while sizes[-1] > self.top_buckets:
+            sizes.append(int(math.ceil(sizes[-1] / float(self.factor))))
+        levels = []
+        for index, size in enumerate(sizes):
+            array = np.zeros(size, dtype=np.uint8)
+            if index < len(self.levels):
+                keep = min(self.filled[index], size)
+                array[:keep] = self.levels[index][:keep]
+            levels.append(array)
+        filled = [self.filled[i] if i < len(self.filled) else 0
+                  for i in range(len(sizes))]
+        # 段が増えたときは、増えた段を下の段から作り直す
+        for index in range(len(self.levels), len(sizes)):
+            if index > 0:
+                filled[index] = 0
+        self.levels, self.filled = levels, filled
+        for index in range(1, len(self.levels)):
+            self._rollup(index)
 
     @property
-    def buckets(self) -> int:
-        return int(self.peaks.shape[0])
+    def level_count(self) -> int:
+        return len(self.levels)
+
+    def bucket_seconds(self, level: int) -> float:
+        return (self.factor ** level) / self.base_rate
 
     @property
-    def complete(self) -> bool:
-        return self.filled >= self.buckets
+    def ready_seconds(self) -> float:
+        """先頭から何秒ぶんが確定しているか。"""
+        return self.filled[0] / self.base_rate if self.levels else 0.0
 
     def ready_ratio(self) -> float:
-        """解析がどこまで進んだか (0.0-1.0)。"""
-        total = self.buckets
-        return min(1.0, self.filled / float(total)) if total else 0.0
+        if self.complete:
+            return 1.0
+        if self.duration <= 0:
+            return 0.0
+        return min(1.0, self.ready_seconds / self.duration)
 
     def display_scale(self) -> float:
         """描画時に掛ける倍率。
@@ -74,37 +130,205 @@ class Waveform:
         一杯になるまで持ち上げる。ただし上限を設けて、ほぼ無音の素材の
         ノイズが波形として見えてしまうのを防ぐ。
         """
-        if self.filled <= 0:
-            return 1.0
-        peak = float(self.peaks[:self.filled].max())
+        peak = self._peak / 255.0
         if peak <= 0.02:
             return 1.0
         return min(1.0 / peak, 8.0)
+
+    # ------------------------------------------------------------------
+    # 書き込み (解析スレッド)
+    # ------------------------------------------------------------------
+    def append(self, values: np.ndarray) -> None:
+        """最も細かい段の続きを書き足し、上の段を追従させる。"""
+        values = np.asarray(values, dtype=np.uint8)
+        if values.size == 0:
+            return
+        start = self.filled[0]
+        need = start + values.size
+        if need > self.levels[0].size:
+            # メタ情報の尺より実際の音声が長かった: 余裕を持って広げる
+            self._allocate(max(need, int(self.levels[0].size * 1.25) + 1))
+        self.levels[0][start:need] = values
+        self._peak = max(self._peak, int(values.max()))
+        self.filled[0] = need
+        for index in range(1, len(self.levels)):
+            self._rollup(index)
+
+    def _rollup(self, index: int, final: bool = False) -> None:
+        """下の段の確定分から、この段の確定できる本数ぶんを作る。"""
+        below, below_filled = self.levels[index - 1], self.filled[index - 1]
+        target = self.levels[index]
+        done = self.filled[index]
+        if final:
+            ready = int(math.ceil(below_filled / float(self.factor)))
+        else:
+            ready = below_filled // self.factor     # まとめる相手が揃った本数だけ
+        ready = min(ready, target.size)
+        if ready <= done:
+            return
+        lo, hi = done * self.factor, min(ready * self.factor, below_filled)
+        chunk = below[lo:hi]
+        whole = (hi - lo) // self.factor
+        if whole:
+            target[done:done + whole] = chunk[:whole * self.factor].reshape(
+                whole, self.factor).max(axis=1)
+        if done + whole < ready:                    # 末尾の端数 (final のときだけ)
+            target[done + whole] = chunk[whole * self.factor:].max()
+        self.filled[index] = ready
+
+    def finish(self) -> None:
+        """解析の終わり。端数の本数も上の段へ反映し、余った領域を詰める。"""
+        base = self.filled[0]
+        if base < self.levels[0].size:
+            self._shrink(base)
+        for index in range(1, len(self.levels)):
+            self._rollup(index, final=True)
+        # 実際に読めた音声の長さに合わせる (タイムライン側は自分の尺を使う)
+        self.duration = base / self.base_rate
+        self.complete = True
+
+    def _shrink(self, base_count: int) -> None:
+        sizes = [max(1, base_count)]
+        for _ in range(1, len(self.levels)):
+            sizes.append(max(1, int(math.ceil(sizes[-1] / float(self.factor)))))
+        self.levels = [level[:size].copy() for level, size in zip(self.levels, sizes)]
+        self.filled = [min(f, size) for f, size in zip(self.filled, sizes)]
+
+    # ------------------------------------------------------------------
+    # 読み出し (UI スレッド)
+    # ------------------------------------------------------------------
+    def level_for(self, seconds_per_column: float) -> int:
+        """1 列あたりの秒数に最も合う段 (1 列に 1 本以上が入る最も粗い段)。
+
+        対数 1 回で決まるので、段の数や動画の長さにはよらない。
+        """
+        if seconds_per_column <= 0 or not self.levels:
+            return 0
+        ratio = seconds_per_column * self.base_rate
+        if ratio < self.factor:
+            return 0
+        level = int(math.floor(math.log(ratio, self.factor) + 1e-9))
+        return max(0, min(level, len(self.levels) - 1))
+
+    def columns(self, start: float, end: float, count: int) -> Tuple[np.ndarray, int]:
+        """start-end 秒を count 列に割ったときの各列の振幅 (0.0-1.0)。
+
+        戻り値は (振幅の配列, 確定している列数)。確定していない列 (解析が
+        まだ届いていない) は配列の後ろに 0 で入る。1 列あたり読む本数は
+        段の選び方から高々 factor+1 本なので、計算量は count だけで決まる。
+        """
+        count = max(0, int(count))
+        values = np.zeros(count, dtype=np.float32)
+        if count == 0 or end <= start or not self.levels:
+            return values, 0
+        per_column = (end - start) / float(count)
+        level = self.level_for(per_column)
+        data, filled = self.levels[level], self.filled[level]
+        if filled <= 0:
+            return values, 0
+        bucket = self.bucket_seconds(level)
+
+        edges = (start + per_column * np.arange(count + 1, dtype=np.float64)) / bucket
+        lo = np.floor(edges[:-1]).astype(np.int64)
+        hi = np.maximum(np.ceil(edges[1:]).astype(np.int64), lo + 1)
+        ready = int(np.searchsorted(lo, filled, side="left"))   # lo < filled の列数
+        if ready <= 0:
+            return values, 0
+        lo, hi = lo[:ready], np.minimum(hi[:ready], filled)
+        lo = np.clip(lo, 0, filled - 1)
+        hi = np.maximum(hi, lo + 1)
+        width = int((hi - lo).max())
+        best = data[lo].astype(np.uint8)
+        for offset in range(1, width):               # 1 列あたり高々数本
+            index = np.minimum(lo + offset, hi - 1)
+            np.maximum(best, data[index], out=best)
+        values[:ready] = best.astype(np.float32) / 255.0
+        return values, ready
+
+    # ------------------------------------------------------------------
+    # 保存
+    # ------------------------------------------------------------------
+    def save(self, path: str) -> None:
+        arrays = {"level{}".format(i): level[:filled]
+                  for i, (level, filled) in enumerate(zip(self.levels, self.filled))}
+        meta = np.array([self.duration, self.base_rate, self.factor,
+                         self.top_buckets, self._peak], dtype=np.float64)
+        temp = path + ".tmp.npz"
+        np.savez(temp, meta=meta, **arrays)
+        os.replace(temp, path)
+
+    @classmethod
+    def load(cls, path: str) -> Optional["WaveformPyramid"]:
+        try:
+            with np.load(path) as data:
+                meta = data["meta"]
+                count = sum(1 for name in data.files if name.startswith("level"))
+                levels = [np.array(data["level{}".format(i)], dtype=np.uint8)
+                          for i in range(count)]
+        except Exception:
+            return None
+        if not levels or levels[0].size == 0 or meta.size < 5:
+            return None
+        pyramid = cls.__new__(cls)
+        pyramid.duration = float(meta[0])
+        pyramid.base_rate = float(meta[1])
+        pyramid.factor = int(meta[2])
+        pyramid.top_buckets = int(meta[3])
+        pyramid._peak = int(meta[4])
+        pyramid.levels = levels
+        pyramid.filled = [level.size for level in levels]
+        pyramid.complete = True
+        if pyramid.base_rate <= 0 or pyramid.factor < 2:
+            return None
+        return pyramid
+
+
+# 以前の名前 (タイムラインや外部のスクリプトから参照されている)
+Waveform = WaveformPyramid
+
+
+def peaks_from_samples(samples: np.ndarray, per_bucket: int) -> np.ndarray:
+    """s16 のサンプル列を per_bucket 個ずつのピーク (0-255) にまとめる。
+
+    端数は呼び出し側が持ち越す。int16 のまま abs() を取ると -32768 が
+    桁あふれするので、最大値と最小値から振幅を求める。0 でない音は
+    必ず 1 以上にして、ごく小さな音でも芯が見えるようにする。
+    """
+    whole = samples.size // per_bucket
+    if whole <= 0:
+        return np.zeros(0, dtype=np.uint8)
+    blocks = samples[:whole * per_bucket].reshape(whole, per_bucket)
+    amplitude = np.maximum(blocks.max(axis=1).astype(np.int32),
+                           -blocks.min(axis=1).astype(np.int32))
+    scaled = np.ceil(amplitude * (255.0 / _FULL_SCALE))
+    return np.clip(scaled, 0, 255).astype(np.uint8)
 
 
 # ---------------------------------------------------------------------------
 # キャッシュ
 # ---------------------------------------------------------------------------
-_memory_cache: "OrderedDict[str, np.ndarray]" = OrderedDict()
+_memory_cache: "OrderedDict[str, WaveformPyramid]" = OrderedDict()
 _memory_lock = threading.Lock()
 
 
-def _cache_key(path: str, buckets: int, identity: str = "") -> str:
+def _cache_key(path: str, identity: str = "") -> str:
     """ファイルの実体が変わればキーも変わるようにする。
 
     連結プレイリストはリストファイル自体が読み込みのたびに作り直されるので、
     パスでは同一性を判定できない。呼び出し側が「内容が同じなら同じになる
     識別子」を渡してきた場合はそちらを使う。
     """
+    tail = "{}|{}|{}|{}".format(_CACHE_VERSION, WAVEFORM_BASE_RATE,
+                                WAVEFORM_LEVEL_FACTOR, WAVEFORM_RATE)
     if identity:
-        raw = "{}|{}|{}".format(identity, buckets, WAVEFORM_RATE)
+        raw = "{}|{}".format(identity, tail)
         return hashlib.sha1(raw.encode("utf-8", "replace")).hexdigest()
     try:
         stat = os.stat(path)
         stamp = "{}:{}".format(stat.st_size, int(stat.st_mtime))
     except OSError:
         stamp = "0:0"
-    raw = "{}|{}|{}|{}".format(os.path.abspath(path), stamp, buckets, WAVEFORM_RATE)
+    raw = "{}|{}|{}".format(os.path.abspath(path), stamp, tail)
     return hashlib.sha1(raw.encode("utf-8", "replace")).hexdigest()
 
 
@@ -112,53 +336,49 @@ def _cache_dir() -> str:
     return os.path.join(str(config_dir()), "waveform")
 
 
-def _load_cached(key: str) -> Optional[np.ndarray]:
+def _load_cached(key: str) -> Optional[WaveformPyramid]:
     with _memory_lock:
         cached = _memory_cache.get(key)
         if cached is not None:
             _memory_cache.move_to_end(key)
             return cached
-
-    path = os.path.join(_cache_dir(), key + ".npy")
-    try:
-        peaks = np.load(path)
-    except Exception:
-        return None
-    if peaks.ndim != 1 or peaks.size == 0:
-        return None
-    peaks = peaks.astype(np.float32, copy=False)
-    _remember(key, peaks)
-    return peaks
+    pyramid = WaveformPyramid.load(os.path.join(_cache_dir(), key + ".npz"))
+    if pyramid is not None:
+        _remember(key, pyramid)
+    return pyramid
 
 
-def _remember(key: str, peaks: np.ndarray) -> None:
+def _remember(key: str, pyramid: WaveformPyramid) -> None:
     with _memory_lock:
-        _memory_cache[key] = peaks
+        _memory_cache[key] = pyramid
         _memory_cache.move_to_end(key)
         while len(_memory_cache) > WAVEFORM_CACHE_ITEMS:
             _memory_cache.popitem(last=False)
 
 
-def _store_cached(key: str, peaks: np.ndarray) -> None:
-    _remember(key, peaks)
+def _store_cached(key: str, pyramid: WaveformPyramid) -> None:
+    _remember(key, pyramid)
     directory = _cache_dir()
     try:
         os.makedirs(directory, exist_ok=True)
-        np.save(os.path.join(directory, key + ".npy"), peaks)
+        pyramid.save(os.path.join(directory, key + ".npz"))
     except Exception:
         return          # キャッシュは無くても動く
     _prune(directory)
 
 
 def _prune(directory: str) -> None:
-    """古いキャッシュを掃除する (放っておくと際限なく溜まるため)。"""
+    """古いキャッシュを掃除する (放っておくと際限なく溜まるため)。
+
+    以前の形式 (.npy の単一解像度) も期限が来たら消える。
+    """
     limit = time.time() - WAVEFORM_CACHE_DAYS * 86400
     try:
         entries = os.listdir(directory)
     except OSError:
         return
     for name in entries:
-        if not name.endswith(".npy"):
+        if not name.endswith((".npy", ".npz")):
             continue
         target = os.path.join(directory, name)
         try:
@@ -194,23 +414,23 @@ def _build_command(ffmpeg: str, path: str) -> list:
     ]
 
 
-def extract(path: str, duration: float, buckets: int = WAVEFORM_BUCKETS,
+def extract(path: str, duration: float,
             cancel: Optional[threading.Event] = None,
-            on_progress=None) -> Optional[np.ndarray]:
-    """波形を抽出して 0.0-1.0 のピーク配列を返す。
+            on_progress=None) -> Optional[WaveformPyramid]:
+    """波形ピラミッドを作る。
 
-    on_progress(peaks, filled) が与えられていれば、解析の途中経過を
-    バケット単位で通知する。音声が無い / 取得できない場合は None。
+    on_progress(pyramid) が与えられていれば、解析の途中経過を
+    _EMIT_INTERVAL 秒ごとに通知する (毎回同じオブジェクト)。
+    音声が無い / 取得できない場合は None。
     """
-    if duration <= 0 or buckets <= 0:
+    if duration <= 0:
         return None
     ffmpeg = ffmpeg_tools.find_ffmpeg()
     if not ffmpeg:
         return None
 
-    # 1 バケットぶんのサンプル数。端数はバケット境界を都度計算して吸収する。
-    total_samples = max(1, int(round(duration * WAVEFORM_RATE)))
-    peaks = np.zeros(buckets, dtype=np.float32)
+    per_bucket = max(1, int(round(WAVEFORM_RATE / float(WAVEFORM_BASE_RATE))))
+    pyramid = WaveformPyramid(duration)
 
     try:
         proc = ffmpeg_tools.popen_hidden(
@@ -224,17 +444,10 @@ def extract(path: str, duration: float, buckets: int = WAVEFORM_BUCKETS,
     # 読み取りで待っている間に別の動画を開いても ffmpeg が残らない
     watch = watchdog.watch(proc, "ffmpeg (波形)", STREAM_HANG_TIMEOUT, cancel_event=cancel)
 
-    filled = 0            # 確定したバケット数
-    last_emit = 0         # 最後に途中経過を流したときのバケット数
-    consumed = 0          # 処理済みサンプル数
     residue = np.zeros(0, dtype=np.int16)
     got_any = False
+    last_emit = time.monotonic()
     stream = proc.stdout
-
-    def bucket_end(index: int) -> int:
-        """index 番目のバケットが終わるサンプル位置。"""
-        return int(round(total_samples * (index + 1) / float(buckets)))
-
     try:
         while stream is not None:
             if cancel is not None and cancel.is_set():
@@ -250,26 +463,14 @@ def extract(path: str, duration: float, buckets: int = WAVEFORM_BUCKETS,
                 continue
             block = np.frombuffer(data[:usable], dtype="<i2")
             residue = np.concatenate((residue, block)) if residue.size else block
-
-            while filled < buckets:
-                need = bucket_end(filled) - consumed
-                if need <= 0:          # 長さ 0 のバケット (極端に短い動画)
-                    peaks[filled] = peaks[filled - 1] if filled else 0.0
-                    filled += 1
-                    continue
-                if residue.size < need:
-                    break
-                chunk = residue[:need]
-                # int16 のまま abs() を取ると -32768 が桁あふれするので
-                # Python の int に落としてから振幅を求める
-                peaks[filled] = max(int(chunk.max()),
-                                    -int(chunk.min())) / _FULL_SCALE
-                residue = residue[need:]
-                consumed += need
-                filled += 1
-            if on_progress is not None and filled - last_emit >= _EMIT_EVERY:
-                last_emit = filled
-                on_progress(peaks, filled)
+            peaks = peaks_from_samples(residue, per_bucket)
+            if peaks.size:
+                pyramid.append(peaks)
+                residue = residue[peaks.size * per_bucket:]
+            now = time.monotonic()
+            if on_progress is not None and now - last_emit >= _EMIT_INTERVAL:
+                last_emit = now
+                on_progress(pyramid)
     except (OSError, ValueError):
         pass
     finally:
@@ -285,13 +486,11 @@ def extract(path: str, duration: float, buckets: int = WAVEFORM_BUCKETS,
         return None
     if cancel is not None and cancel.is_set():
         return None
-
-    # 末尾に届かなかったぶん (メタ情報の duration が実尺より長い場合など) は
-    # 最後に読めた値で埋めずに 0 のままにする。無音として描かれる。
-    if residue.size and filled < buckets:
-        peaks[filled] = max(int(residue.max()), -int(residue.min())) / _FULL_SCALE
-        filled += 1
-    return peaks
+    if residue.size:                     # 末尾の端数も 1 本にする
+        tail = peaks_from_samples(residue, residue.size)
+        pyramid.append(tail)
+    pyramid.finish()
+    return pyramid
 
 
 # ---------------------------------------------------------------------------
@@ -300,7 +499,7 @@ def extract(path: str, duration: float, buckets: int = WAVEFORM_BUCKETS,
 class WaveformAnalyzer:
     """波形をバックグラウンドで作り、キュー経由で UI へ渡す。
 
-    イベントは ("waveform", Waveform) / ("waveform_done", Waveform | None)。
+    イベントは ("waveform", WaveformPyramid) / ("waveform_done", WaveformPyramid | None)。
     MediaAnalyzer と同じく世代番号で古い結果を捨てる。
     """
 
@@ -313,8 +512,7 @@ class WaveformAnalyzer:
 
     # ------------------------------------------------------------------
     def start(self, path: str, duration: float,
-              buckets: int = WAVEFORM_BUCKETS,
-              identity: str = "") -> Optional[Waveform]:
+              identity: str = "") -> Optional[WaveformPyramid]:
         """解析を開始する。キャッシュ済みなら即座に完成品を返す。
 
         戻り値が None でない場合、スレッドは起動していない。
@@ -323,17 +521,16 @@ class WaveformAnalyzer:
         self.cancel()
         self._token += 1
         token = self._token
-        key = _cache_key(path, buckets, identity)
+        key = _cache_key(path, identity)
         self._active_key = key
 
         cached = _load_cached(key)
-        if cached is not None and cached.shape[0] == buckets:
-            return Waveform(peaks=cached, filled=buckets, duration=duration)
+        if cached is not None:
+            return cached
 
         self._cancel = threading.Event()
         self._thread = threading.Thread(
-            target=self._run, args=(path, duration, buckets, key, token,
-                                    self._cancel),
+            target=self._run, args=(path, duration, key, token, self._cancel),
             name="split-waveform", daemon=True)
         self._thread.start()
         return None
@@ -360,25 +557,21 @@ class WaveformAnalyzer:
             except queue.Empty:
                 return
 
-    def _run(self, path: str, duration: float, buckets: int, key: str,
+    def _run(self, path: str, duration: float, key: str,
              token: int, cancel: threading.Event) -> None:
-        def progress(peaks: np.ndarray, filled: int) -> None:
-            if cancel.is_set():
-                return
-            # 途中経過は複製して渡す (ワーカー側は書き換え続けるため)
-            self._events.put((token, ("waveform", Waveform(
-                peaks=peaks.copy(), filled=filled, duration=duration))))
+        def progress(pyramid: WaveformPyramid) -> None:
+            if not cancel.is_set():
+                self._events.put((token, ("waveform", pyramid)))
 
         try:
-            peaks = extract(path, duration, buckets, cancel, progress)
+            pyramid = extract(path, duration, cancel, progress)
         except Exception:
-            peaks = None
+            pyramid = None
 
         if cancel.is_set():
             return
-        if peaks is None:
+        if pyramid is None:
             self._events.put((token, ("waveform_done", None)))
             return
-        _store_cached(key, peaks)
-        self._events.put((token, ("waveform_done", Waveform(
-            peaks=peaks, filled=buckets, duration=duration))))
+        _store_cached(key, pyramid)
+        self._events.put((token, ("waveform_done", pyramid)))

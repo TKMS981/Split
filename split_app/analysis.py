@@ -1,4 +1,5 @@
-"""動画の解析処理 (キーフレーム一覧 / フィルムストリップ用サムネイル)。
+"""動画の解析処理 (キーフレーム一覧 / フィルムストリップ用サムネイル /
+シーンチェンジ検出)。
 
 どちらも UI を止めないようワーカースレッドで実行し、結果はキュー経由で
 受け渡す。動画を読み込み直したときは世代番号 (token) で古い結果を捨てる。
@@ -6,7 +7,9 @@
 
 from __future__ import annotations
 
+import json
 import logging
+import os
 import queue
 import re
 import subprocess
@@ -18,8 +21,9 @@ import numpy as np
 from PIL import Image
 
 from . import ffmpeg_tools
-from .config import (STREAM_HANG_TIMEOUT, THUMBNAIL_COUNT, THUMBNAIL_HEIGHT,
-                     THUMBNAIL_WORKERS)
+from .config import (SCENE_ANALYSIS_WIDTH, SCENE_MIN_GAP, SCENE_THRESHOLD,
+                     STREAM_HANG_TIMEOUT, THUMBNAIL_COUNT, THUMBNAIL_HEIGHT,
+                     THUMBNAIL_WORKERS, config_dir)
 
 _log = logging.getLogger("split.analysis")
 
@@ -125,6 +129,234 @@ def _keyframes_via_ffmpeg(path: str, hang_timeout: float,
         return []
     times.sort()
     return times
+
+
+# ---------------------------------------------------------------------------
+# シーンチェンジ
+# ---------------------------------------------------------------------------
+_OUT_TIME_RE = re.compile(r"^out_time_(?:us|ms)=(\d+)")
+
+
+def scene_command(ffmpeg: str, path: str, threshold: float = SCENE_THRESHOLD,
+                  use_hwaccel: bool = True) -> List[str]:
+    """シーンの切り替わりの時刻を showinfo で出させるコマンド。
+
+    判定は小さく縮小してから行う (scene の値は縮小してもほぼ変わらず、
+    計算量は画素数に比例して減る)。-progress を標準エラーへ混ぜて、
+    解析がどこまで進んだかも同じ出力から読む。
+    """
+    graph = ("scale={}:-2:flags=fast_bilinear,"
+             "select='gt(scene,{:.3f})',showinfo").format(SCENE_ANALYSIS_WIDTH,
+                                                         threshold)
+    return ([ffmpeg, "-hide_banner", "-nostdin", "-nostats", "-loglevel", "info"]
+            + (_hwaccel_args() if use_hwaccel else [])
+            + ffmpeg_tools.input_args(path)
+            + ["-i", path, "-map", "0:v:0", "-an", "-sn", "-dn",
+               "-vf", graph, "-fps_mode", "passthrough",
+               "-progress", "pipe:2", "-f", "null", "-"])
+
+
+def merge_scene_times(times: Sequence[float], min_gap: float = SCENE_MIN_GAP,
+                      duration: float = 0.0) -> List[float]:
+    """並べ替え、近すぎる切り替わり (フラッシュなど) を 1 つにまとめる。
+
+    先頭 (0 秒付近) と末尾は「切り替わり」ではないので除く。
+    """
+    result: List[float] = []
+    for value in sorted(times):
+        if value < min_gap or (duration > 0 and value > duration - min_gap / 2):
+            continue
+        if result and value - result[-1] < min_gap:
+            continue
+        result.append(value)
+    return result
+
+
+def detect_scenes(path: str, duration: float = 0.0,
+                  threshold: float = SCENE_THRESHOLD,
+                  hang_timeout: float = STREAM_HANG_TIMEOUT,
+                  cancel_event: Optional[threading.Event] = None,
+                  on_progress: Optional[Callable[[float], None]] = None,
+                  use_hwaccel: bool = True) -> Optional[List[float]]:
+    """シーンが切り替わる時刻 (秒、ファイルの先頭からの位置) を返す。
+
+    出力は 1 行ずつ読む (全フレームを解析するので長尺では行数が多い)。
+    中止・無応答・失敗のときは None。切り替わりが無ければ空のリスト。
+    """
+    ffmpeg = ffmpeg_tools.find_ffmpeg()
+    if not ffmpeg:
+        return None
+    times: List[float] = []
+    last_report = [0.0]
+
+    def on_line(line: str) -> None:
+        if "pts_time:" in line:
+            match = _PTS_TIME_RE.search(line)
+            if match:
+                times.append(float(match.group(1)))
+            return
+        if on_progress is not None and duration > 0 and line.startswith("out_time_"):
+            match = _OUT_TIME_RE.match(line)
+            if match:
+                seconds = int(match.group(1)) / 1e6
+                ratio = max(0.0, min(1.0, seconds / duration))
+                if ratio - last_report[0] >= 0.01:
+                    last_report[0] = ratio
+                    on_progress(ratio)
+
+    result = ffmpeg_tools.read_lines(
+        scene_command(ffmpeg, path, threshold, use_hwaccel), on_line,
+        source="stderr", name="ffmpeg (シーン検出)",
+        hang_timeout=hang_timeout, cancel_event=cancel_event)
+    if result.cancelled:
+        return None
+    if not result.ok or (result.returncode not in (0, None) and not times):
+        _log.warning("シーン検出に失敗しました (%s): %s",
+                     "無応答" if result.hung else result.error or result.returncode, path)
+        return None
+    return merge_scene_times(times, duration=duration)
+
+
+def scene_cache_path(key: str, threshold: float = SCENE_THRESHOLD) -> str:
+    name = "{}_{:.3f}.json".format(key, threshold)
+    return os.path.join(str(config_dir()), "scenes", name)
+
+
+def load_scene_cache(key: str, threshold: float = SCENE_THRESHOLD) -> Optional[List[float]]:
+    try:
+        with open(scene_cache_path(key, threshold), "r", encoding="utf-8") as handle:
+            data = json.load(handle)
+        return [float(value) for value in data.get("scenes", [])]
+    except (OSError, ValueError, TypeError, AttributeError):
+        return None
+
+
+def store_scene_cache(key: str, scenes: Sequence[float],
+                      threshold: float = SCENE_THRESHOLD) -> None:
+    path = scene_cache_path(key, threshold)
+    try:
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        temp = path + ".tmp"
+        with open(temp, "w", encoding="utf-8") as handle:
+            json.dump({"version": 1, "scenes": [round(v, 4) for v in scenes]}, handle)
+        os.replace(temp, path)
+    except OSError:
+        pass        # キャッシュは無くても動く
+
+
+def scene_bounds(scenes: Sequence[float], seconds: float,
+                 duration: float) -> Tuple[float, float]:
+    """seconds を含むシーンの (始まり, 終わり)。"""
+    import bisect
+
+    index = bisect.bisect_right(list(scenes), seconds + 1e-6)
+    start = scenes[index - 1] if index > 0 else 0.0
+    end = scenes[index] if index < len(scenes) else duration
+    return start, end
+
+
+def adjacent_scene(scenes: Sequence[float], seconds: float, direction: int,
+                   duration: float) -> Optional[float]:
+    """seconds から見た次 (direction>0) / 前 (direction<0) の切り替わり。
+
+    前方向は「今のシーンの先頭」を飛ばして 1 つ前へ行けるよう、少しだけ
+    手前から探す (先頭ちょうどで押し続けても戻れるように)。
+    """
+    if direction > 0:
+        for value in scenes:
+            if value > seconds + 0.01:
+                return value
+        return None
+    candidates = [value for value in scenes if value < seconds - 0.25]
+    if candidates:
+        return candidates[-1]
+    return 0.0 if seconds > 0.25 else None
+
+
+class SceneAnalyzer:
+    """シーン検出をバックグラウンドで行う (ファイル 1 本ずつ)。
+
+    parts は (ファイル, 連結上の開始秒, 尺) の並び。イベントは
+    ("scene_progress", 0.0-1.0) / ("scenes", [秒, ...]) (途中経過を含む) /
+    ("scenes_done", [秒, ...] | None) の形で届く。
+    """
+
+    def __init__(self) -> None:
+        self._events: "queue.Queue[Tuple[int, Tuple[str, object]]]" = queue.Queue()
+        self._token = 0
+        self._cancel = threading.Event()
+
+    def start(self, parts: Sequence[Tuple[str, float, float]],
+              threshold: float = SCENE_THRESHOLD, cache_key: str = "",
+              use_hwaccel: bool = True, use_cache: bool = True) -> Optional[List[float]]:
+        """解析を始める。キャッシュがあればそれを返し、スレッドは起動しない。"""
+        self.cancel()
+        self._token += 1
+        token = self._token
+        if cache_key and use_cache:
+            cached = load_scene_cache(cache_key, threshold)
+            if cached is not None:
+                return cached
+        self._cancel = cancel = threading.Event()
+        threading.Thread(target=self._run,
+                         args=(list(parts), threshold, cache_key, use_hwaccel,
+                               token, cancel),
+                         name="split-scenes", daemon=True).start()
+        return None
+
+    def cancel(self) -> None:
+        self._cancel.set()
+        while True:
+            try:
+                self._events.get_nowait()
+            except queue.Empty:
+                break
+
+    def poll_event(self) -> Optional[Tuple[str, object]]:
+        while True:
+            try:
+                token, event = self._events.get_nowait()
+            except queue.Empty:
+                return None
+            if token == self._token:
+                return event
+
+    def _run(self, parts, threshold, cache_key, use_hwaccel, token, cancel) -> None:
+        def emit(event) -> None:
+            if not cancel.is_set():
+                self._events.put((token, event))
+
+        total = sum(max(0.0, part[2]) for part in parts) or 1.0
+        done_seconds = 0.0
+        found: List[float] = []
+        failed = False
+        for path, offset, length in parts:
+            if cancel.is_set():
+                return
+
+            def progress(ratio: float, base=done_seconds, length=length) -> None:
+                emit(("scene_progress", (base + ratio * length) / total))
+
+            try:
+                times = detect_scenes(path, length, threshold, cancel_event=cancel,
+                                      on_progress=progress, use_hwaccel=use_hwaccel)
+            except Exception:
+                _log.exception("シーン検出に失敗しました: %s", path)
+                times = None
+            if cancel.is_set():
+                return
+            if times is None:
+                failed = True       # 1 本だめでも残りは続ける
+            else:
+                found.extend(offset + value for value in times)
+                emit(("scenes", sorted(found)))
+            done_seconds += max(0.0, length)
+            emit(("scene_progress", done_seconds / total))
+
+        scenes = sorted(found)
+        if not failed and cache_key:
+            store_scene_cache(cache_key, scenes, threshold)
+        emit(("scenes_done", scenes if (scenes or not failed) else None))
 
 
 def nearest_keyframe(keyframes: List[float], seconds: float,
@@ -345,6 +577,57 @@ class MediaAnalyzer:
         if not cancel.is_set():
             self._emit(token, ("thumbnails", slots))
             self._emit(token, ("done", None))
+
+
+def compose_filmstrip_range(images: Sequence[Optional[Image.Image]], width: int,
+                            height: int, view_start: float, view_end: float,
+                            duration: float) -> Optional[Image.Image]:
+    """タイムラインの表示範囲 (view_start-view_end 秒) ぶんだけ帯を合成する。
+
+    サムネイル i は動画全体を等分した i 番目の区間を受け持つ。拡大すると
+    1 枠が何千 px にもなるので、枠全体の画像は作らず、見えている部分に
+    当たる元画像の範囲だけを切り出して縮小・拡大する (処理量は表示幅で決まる)。
+    全体表示 (0-duration) のときの見た目は compose_filmstrip() と同じ。
+    """
+    if (not images or width <= 0 or height <= 0 or duration <= 0
+            or view_end <= view_start or all(image is None for image in images)):
+        return None
+    count = len(images)
+    span = float(view_end - view_start)
+    complete = all(image is not None for image in images)
+    strip = Image.new("RGB" if complete else "RGBA", (width, height),
+                      (0, 0, 0) if complete else (0, 0, 0, 0))
+    first = max(0, int(view_start / duration * count))
+    last = min(count - 1, int(view_end / duration * count))
+    for index in range(first, last + 1):
+        source = images[index]
+        if source is None:
+            continue
+        # 枠の両端 (連続座標)
+        slot_left = (duration * index / count - view_start) / span * width
+        slot_right = (duration * (index + 1) / count - view_start) / span * width
+        left, right = int(round(slot_left)), int(round(slot_right))
+        slot_width = max(1, right - left)
+        visible_left, visible_right = max(0, left), min(width, right)
+        if visible_right <= visible_left:
+            continue
+
+        # 枠に収めたときの元画像上の範囲 (中央クロップ。足りなければ引き伸ばし)
+        scale = height / float(source.height)
+        scaled_width = source.width * scale
+        if scaled_width > slot_width:
+            used = slot_width / scale
+            src_left = (source.width - used) / 2.0
+        else:
+            used = float(source.width)
+            src_left = 0.0
+        per_px = used / slot_width
+        box = (src_left + (visible_left - left) * per_px, 0,
+               src_left + (visible_right - left) * per_px, source.height)
+        piece = source.resize((visible_right - visible_left, height),
+                              Image.BILINEAR, box=box)
+        strip.paste(piece, (visible_left, 0))
+    return strip
 
 
 def compose_filmstrip(images: Sequence[Optional[Image.Image]], width: int,

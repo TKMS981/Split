@@ -7,6 +7,11 @@
 * 登録済みクリップ
 * 音声波形 (表示 ON のときだけ帯の下に 1 レーン増える)
 * キーフレーム位置 (無劣化カットが可能な位置)
+* シーンの切り替わり (自動検出したシーンマーカー。クリックで吸着)
+
+Ctrl (macOS は ⌘) + ホイールで拡大・縮小、ホイール / 横スクロールで
+表示範囲を動かせる。座標変換はすべて表示範囲を通すので、各層は
+見えている範囲のぶんだけを描く (波形は解像度の段を選んで読む)。
 
 CTkSlider では表現できないため tk.Canvas で自前描画している。
 色は theme.color() 経由で解決しているので、テーマ切り替え後に redraw() を
@@ -23,26 +28,37 @@ coords / itemconfigure を書き換えるだけで、削除と再生成はしな
 
 from __future__ import annotations
 
+import bisect
+import sys
 import tkinter as tk
 from typing import Callable, Dict, List, Optional, Sequence, Tuple
 
 import numpy as np
 from PIL import ImageTk
 
-from ..analysis import compose_filmstrip
+from ..analysis import compose_filmstrip_range
 from ..timecode import format_timecode
 from .theme import MONO_FAMILY, UI_FAMILY, color
 
 # 目盛りの間隔 (秒)。ラベルは秒までしか出さないので、1 秒未満の刻みは
 # 同じ文字列が並んでしまう。短い動画でも 1 秒刻みから始める。
 _TICK_STEPS = (1, 2, 5, 10, 15, 30, 60, 120, 300, 600, 900, 1800, 3600)
+# 拡大したときに使う 1 秒未満の刻み (ラベルにミリ秒を付ける)
+_FINE_TICK_STEPS = (0.05, 0.1, 0.25, 0.5)
+
+# 拡大の限度 (表示する最短の範囲、秒) と 1 段あたりの倍率
+MIN_VIEW_SPAN = 0.25
+ZOOM_STEP = 1.25
+
+# この距離 (px) 以内でクリックしたらシーンの切り替わりへ吸着する
+SCENE_SNAP_PX = 6
 
 # キーフレームが密集しすぎたときに間引く最小間隔 (px)
 _MIN_KEYFRAME_GAP = 3
 
 # 描画の層 (下から順)。層だけを作り直したときは、redraw() で層の直後に
 # 置いた目印 ("anchor:<層>") の直下へ戻して重なり順を保つ。
-_LAYERS = ("clips", "track", "strip", "range", "bounds", "keys", "wave",
+_LAYERS = ("clips", "track", "strip", "range", "bounds", "scenes", "keys", "wave",
            "outline", "ruler", "markers", "playhead")
 
 
@@ -73,6 +89,8 @@ class Timeline(tk.Canvas):
         on_seek: Optional[Callable[[float], None]] = None,
         on_scrub: Optional[Callable[[bool], None]] = None,
         on_clip_select: Optional[Callable[[int], None]] = None,
+        on_context: Optional[Callable[[float, int, int], None]] = None,
+        on_view_change: Optional[Callable[[float, float], None]] = None,
         **kwargs
     ) -> None:
         super().__init__(
@@ -86,6 +104,8 @@ class Timeline(tk.Canvas):
         self._on_seek = on_seek
         self._on_scrub = on_scrub
         self._on_clip_select = on_clip_select
+        self._on_context = on_context
+        self._on_view_change = on_view_change
 
         self._duration = 0.0
         self._position = 0.0
@@ -93,7 +113,12 @@ class Timeline(tk.Canvas):
         self._out: Optional[float] = None
         self._clips: List[Tuple[float, float]] = []
         self._keyframes: List[float] = []
+        self._scenes: List[float] = []
         self._scrubbing = False
+        # 表示範囲 (秒)。_view_span が 0 なら全体を表示している
+        self._view_start = 0.0
+        self._view_span = 0.0
+        self._redraw_job = None
 
         # 書き換えで使い回すアイテムの ID (redraw() で作り直す)。
         # 空なら、まだ描けていない (幅が決まっていない) ということ。
@@ -121,17 +146,127 @@ class Timeline(tk.Canvas):
         self.bind("<Button-1>", self._on_press)
         self.bind("<B1-Motion>", self._on_drag)
         self.bind("<ButtonRelease-1>", self._on_release)
+        self.bind("<Motion>", self._on_motion)
+        # 右クリック (macOS は 2 番ボタンと Control+クリックも)
+        for sequence in ("<Button-3>", "<Button-2>", "<Control-Button-1>"):
+            if sequence == "<Button-2>" and sys.platform != "darwin":
+                continue
+            self.bind(sequence, self._on_context_click)
+        # ホイール: 修飾キー付きで拡大縮小、無しで横移動
+        self.bind("<MouseWheel>", self._on_wheel)
+        self.bind("<Shift-MouseWheel>", lambda e: self._on_wheel(e, pan=True))
+        for modifier in ("Control", "Command") if sys.platform == "darwin" else ("Control",):
+            try:
+                self.bind("<{}-MouseWheel>".format(modifier),
+                          lambda e: self._on_wheel(e, zoom=True))
+            except tk.TclError:
+                pass
+        self.bind("<Button-4>", lambda e: self._on_wheel(e, delta=1))     # Linux
+        self.bind("<Button-5>", lambda e: self._on_wheel(e, delta=-1))
 
     # ------------------------------------------------------------------
     # 外部から状態を流し込む
     # ------------------------------------------------------------------
     def set_duration(self, duration: float) -> None:
         self._duration = max(0.0, duration or 0.0)
+        self._view_start, self._view_span = 0.0, 0.0     # 別の動画では全体表示に戻す
         self.redraw()
+        self._notify_view()
 
     def set_position(self, position: float) -> None:
         self._position = max(0.0, min(position, self._duration))
+        if self.zoomed and not self._scrubbing:
+            start, end = self.view_range
+            if not start <= self._position <= end:
+                # 再生ヘッドが表示範囲を出たら、少し手前から見えるようにめくる
+                self.set_view(self._position - self._view_span * 0.1, self._view_span)
+                return
         self._update_playhead()
+
+    def set_scenes(self, scenes: Sequence[float]) -> None:
+        """自動検出したシーンの切り替わり (秒)。"""
+        self._scenes = sorted(float(v) for v in scenes)
+        self._rebuild_layer("scenes")
+
+    @property
+    def scenes(self) -> List[float]:
+        return list(self._scenes)
+
+    # ------------------------------------------------------------------
+    # 表示範囲 (ズーム)
+    # ------------------------------------------------------------------
+    @property
+    def zoomed(self) -> bool:
+        return self._view_span > 0 and self._view_span < self._duration - 1e-9
+
+    @property
+    def view_range(self) -> Tuple[float, float]:
+        if not self.zoomed:
+            return 0.0, self._duration
+        return self._view_start, self._view_start + self._view_span
+
+    @property
+    def zoom_factor(self) -> float:
+        start, end = self.view_range
+        return self._duration / (end - start) if end > start else 1.0
+
+    def set_view(self, start: float, span: float) -> None:
+        """表示範囲を変える (範囲は動画の内側に丸める)。"""
+        if self._duration <= 0:
+            return
+        span = max(min(MIN_VIEW_SPAN, self._duration), min(span, self._duration))
+        if span >= self._duration - 1e-9:
+            start, span = 0.0, 0.0
+        else:
+            start = max(0.0, min(start, self._duration - span))
+        if (start, span) == (self._view_start, self._view_span):
+            return
+        self._view_start, self._view_span = start, span
+        self._request_redraw()
+        self._notify_view()
+
+    def zoom(self, factor: float, anchor: Optional[float] = None) -> None:
+        """factor 倍に拡大する (1 未満で縮小)。anchor の秒位置を画面上で固定する。"""
+        if self._duration <= 0 or factor <= 0:
+            return
+        start, end = self.view_range
+        span = end - start
+        if anchor is None:
+            anchor = self._position if start <= self._position <= end else (start + end) / 2
+        ratio = (anchor - start) / span if span > 0 else 0.5
+        new_span = span / factor
+        self.set_view(anchor - ratio * new_span, new_span)
+
+    def zoom_to_fit(self) -> None:
+        self.set_view(0.0, self._duration)
+
+    def pan(self, fraction: float) -> None:
+        """表示幅の fraction 倍だけ横へずらす (正で右へ)。"""
+        if not self.zoomed:
+            return
+        self.set_view(self._view_start + self._view_span * fraction, self._view_span)
+
+    def _notify_view(self) -> None:
+        if self._on_view_change is not None:
+            start, end = self.view_range
+            try:
+                self._on_view_change(start, end)
+            except Exception:
+                pass
+
+    def _request_redraw(self) -> None:
+        """ホイールの連続入力をまとめて 1 回の描き直しにする。"""
+        if self._redraw_job is not None:
+            return
+
+        def run() -> None:
+            self._redraw_job = None
+            self.redraw()
+
+        try:
+            self._redraw_job = self.after_idle(run)
+        except tk.TclError:
+            self._redraw_job = None
 
     def set_in_out(self, in_point: Optional[float], out_point: Optional[float]) -> None:
         self._in, self._out = in_point, out_point
@@ -191,6 +326,7 @@ class Timeline(tk.Canvas):
     def clear_media(self) -> None:
         self._thumbnails = []
         self._keyframes = []
+        self._scenes = []
         self._strip_photo = None
         self._strip_key = None
         self._waveform = None
@@ -243,16 +379,32 @@ class Timeline(tk.Canvas):
         return self.PAD + self._usable_width()
 
     def _x_for(self, seconds: float) -> float:
+        """秒 → x 座標。表示範囲の外は帯の外側の座標になる (丸めない)。"""
         if self._duration <= 0:
             return float(self.PAD)
-        ratio = max(0.0, min(1.0, seconds / self._duration))
-        return self.PAD + ratio * self._usable_width()
+        start, end = self.view_range
+        seconds = max(0.0, min(seconds, self._duration))
+        return self.PAD + (seconds - start) / (end - start) * self._usable_width()
+
+    def _xc(self, seconds: float) -> float:
+        """_x_for を帯の左右端に丸めたもの (範囲の塗りなど端で切れる物用)。"""
+        return max(float(self.PAD), min(self._x_for(seconds), self._right()))
+
+    def _visible_x(self, seconds: float) -> bool:
+        x = self._x_for(seconds)
+        return self.PAD - 0.5 <= x <= self._right() + 0.5
 
     def _time_for(self, x: float) -> float:
         if self._duration <= 0:
             return 0.0
+        start, end = self.view_range
         ratio = (x - self.PAD) / float(self._usable_width())
-        return max(0.0, min(1.0, ratio)) * self._duration
+        return start + max(0.0, min(1.0, ratio)) * (end - start)
+
+    def _visible_slice(self, values: Sequence[float]) -> Sequence[float]:
+        """昇順の時刻列のうち表示範囲に入るもの (二分探索で切り出す)。"""
+        start, end = self.view_range
+        return values[bisect.bisect_left(values, start):bisect.bisect_right(values, end)]
 
     # ------------------------------------------------------------------
     # アイテム操作の小道具
@@ -335,8 +487,11 @@ class Timeline(tk.Canvas):
         """登録済みクリップを角丸のピルとして帯の上に並べる。"""
         tint = color("clip")
         height = self.RIBBON_BOTTOM - self.RIBBON_TOP
+        view_start, view_end = self.view_range
         for start, end in self._clips:
-            x0, x1 = self._x_for(start), self._x_for(end)
+            if end < view_start or start > view_end:
+                continue
+            x0, x1 = self._xc(start), self._xc(end)
             self._rounded_bar(x0, self.RIBBON_TOP, max(x1, x0 + 3),
                               self.RIBBON_BOTTOM, height / 2.0, tint, "clips")
 
@@ -364,11 +519,13 @@ class Timeline(tk.Canvas):
             self.itemconfigure(item, state="hidden")
             return
 
-        key = (width, height, len(self._thumbnails))
+        view = self.view_range
+        key = (width, height, len(self._thumbnails), view)
         if key != self._strip_key or self._strip_photo is None:
             # 古い帯の Tk 画像を先に解放してから作り直す
             self._strip_photo = None
-            strip = compose_filmstrip(self._thumbnails, width, height)
+            strip = compose_filmstrip_range(self._thumbnails, width, height,
+                                            view[0], view[1], self._duration)
             photo = None
             if strip is not None:
                 try:
@@ -422,7 +579,12 @@ class Timeline(tk.Canvas):
             self._hide(items)
             return
 
-        x0, x1 = self._x_for(low), self._x_for(high)
+        view_start, view_end = self.view_range
+        if high < view_start or low > view_end:
+            # 区間が表示範囲の外: 全体を範囲外として暗くするだけ
+            x0 = x1 = self.PAD if high < view_start else self._right()
+        else:
+            x0, x1 = self._xc(low), self._xc(high)
         top, bottom, right = self.TRACK_TOP, self.TRACK_BOTTOM, self._right()
         if self._has_strip:
             self._place(shade_left, (self.PAD, top, x0, bottom), visible=x0 > self.PAD)
@@ -430,8 +592,8 @@ class Timeline(tk.Canvas):
             self._hide((fill,))
         else:
             self._hide((shade_left, shade_right))
-            self._place(fill, (x0, top, x1, bottom))
-        self._place(frame, (x0, top, x1, bottom))
+            self._place(fill, (x0, top, x1, bottom), visible=x1 > x0)
+        self._place(frame, (x0, top, x1, bottom), visible=x1 > x0)
 
     def _build_bounds(self) -> None:
         """連結したファイルの継ぎ目を破線で示す。
@@ -442,10 +604,44 @@ class Timeline(tk.Canvas):
         if not self._boundaries or self._duration <= 0:
             return
         tint = color("playhead")
-        for seconds in self._boundaries:
+        for seconds in self._visible_slice(self._boundaries):
             x = self._x_for(seconds)
             self.create_line(x, self.TRACK_TOP, x, self.TRACK_BOTTOM,
                              fill=tint, width=1, dash=(3, 3), tags="bounds")
+
+    def _build_scenes(self) -> None:
+        """自動検出したシーンの切り替わり。
+
+        帯を縦に貫く細い線と、帯の上端に掛かる小さな三角 (つまみ) で示す。
+        クリックすると切り替わりの位置へ吸着し、右クリックでシーン単位の
+        操作 (In/Out 設定・クリップ登録) を出す。
+        """
+        if not self._scenes or self._duration <= 0:
+            return
+        tint = color("scene")
+        top, bottom = self.TRACK_TOP, self.TRACK_BOTTOM
+        last_x = -_MIN_KEYFRAME_GAP
+        for seconds in self._visible_slice(self._scenes):
+            x = self._x_for(seconds)
+            if x - last_x < _MIN_KEYFRAME_GAP:
+                continue
+            self.create_line(x, top, x, bottom, fill=tint, width=1, tags="scenes")
+            self.create_polygon(x - 4, top - 1, x + 4, top - 1, x, top + 5,
+                                fill=tint, outline="", tags="scenes")
+            last_x = x
+
+    def scene_near(self, x: float, tolerance: float = SCENE_SNAP_PX) -> Optional[float]:
+        """x 座標の近くにあるシーンの切り替わり (無ければ None)。"""
+        if not self._scenes or self._duration <= 0:
+            return None
+        seconds = self._time_for(x)
+        index = bisect.bisect_left(self._scenes, seconds)
+        best = None
+        for candidate in self._scenes[max(0, index - 1):index + 1]:
+            distance = abs(self._x_for(candidate) - x)
+            if distance <= tolerance and (best is None or distance < best[0]):
+                best = (distance, candidate)
+        return best[1] if best else None
 
     def _build_keys(self) -> None:
         """キーフレーム位置を細い目盛りで示す。
@@ -455,14 +651,11 @@ class Timeline(tk.Canvas):
         if not self._keyframes or self._duration <= 0:
             return
         tint = color("keyframe")
-        right = self._right()
         last_x = -_MIN_KEYFRAME_GAP
-        for seconds in self._keyframes:
+        for seconds in self._visible_slice(self._keyframes):
             x = self._x_for(seconds)
             if x - last_x < _MIN_KEYFRAME_GAP:
                 continue
-            if x > right:
-                break
             self.create_line(x, self.KEYFRAME_TOP, x, self.KEYFRAME_BOTTOM,
                              fill=tint, tags="keys")
             last_x = x
@@ -507,18 +700,14 @@ class Timeline(tk.Canvas):
             return
         self.itemconfigure(label, text="")
 
-        buckets = wave.buckets
-        filled = max(0, min(int(wave.filled), buckets))
-        if buckets <= 0 or filled <= 0:
+        # 表示範囲を列数に割って、段 (解像度) を選んで読む。拡大・縮小しても
+        # 読む量は列数ぶんだけで、元のピークを走査し直さない
+        start, end = self.view_range
+        values, columns = wave.columns(start, end, width)
+        if columns <= 0:
             self._hide((dim, active))
             return
-
-        # 解析が終わっている範囲だけ描く (長尺動画では左から順に伸びていく)
-        columns = max(1, int(round(width * filled / float(buckets))))
-        edges = (np.arange(columns + 1, dtype=np.int64) * filled) // columns
-        # indices が増えない区間では reduceat が要素をそのまま返すので、
-        # 拡大時 (列数 > バケット数) も同じ式で扱える。
-        values = np.maximum.reduceat(wave.peaks[:filled], edges[:columns])
+        values = values[:columns]
 
         top, bottom = self.WAVE_TOP, self.WAVE_BOTTOM
         center = (top + bottom) / 2.0
@@ -548,8 +737,8 @@ class Timeline(tk.Canvas):
             self._hide((active,))
             return
         # In/Out の境界を列番号に直す
-        start = int(np.clip(round(self._x_for(low) - self.PAD), 0, columns))
-        stop = int(np.clip(round(self._x_for(high) - self.PAD), 0, columns))
+        start = int(np.clip(round(self._xc(low) - self.PAD), 0, columns))
+        stop = int(np.clip(round(self._xc(high) - self.PAD), 0, columns))
         self._place_polygon(active, start, stop)
 
     def _place_polygon(self, item: int, start: int, stop: int) -> None:
@@ -583,16 +772,27 @@ class Timeline(tk.Canvas):
             return
 
         right = self._right()
+        view_start, view_end = self.view_range
         step = _TICK_STEPS[-1]
-        for candidate in _TICK_STEPS:
-            if self._x_for(candidate) - self._x_for(0) >= 78:
+        for candidate in _FINE_TICK_STEPS + _TICK_STEPS:
+            if candidate < 1 and not self.zoomed:
+                continue        # 全体表示では 1 秒未満の刻みは使わない
+            if self._x_for(view_start + candidate) - self._x_for(view_start) >= 78:
                 step = candidate
                 break
+        fine = step < 1
 
-        tick = 0.0
-        while tick <= self._duration + 1e-6:
+        index = int(view_start / step)
+        tick = index * step
+        if tick < view_start - 1e-9:
+            index += 1
+        while True:
+            tick = index * step          # 足し算を重ねると誤差が溜まるので毎回掛ける
+            if tick > min(view_end, self._duration) + 1e-6:
+                break
+            index += 1
             x = self._x_for(tick)
-            label = format_timecode(tick, with_ms=False)
+            label = format_timecode(tick, with_ms=fine)
             anchor = "n"
             if x < self.PAD + 24:
                 anchor = "nw"
@@ -604,7 +804,13 @@ class Timeline(tk.Canvas):
                 x, self.KEYFRAME_BOTTOM + 2, anchor=anchor, text=label,
                 fill=color("text_dim"), font=(MONO_FAMILY, 9), tags="ruler",
             )
-            tick += step
+        if self.zoomed:
+            # 拡大中であることと倍率を右上に小さく出す
+            self.create_text(
+                right, self.RIBBON_TOP - 3, anchor="ne",
+                text="×{:.1f}".format(self.zoom_factor),
+                fill=color("text_dim"), font=(MONO_FAMILY, 8), tags="ruler",
+            )
 
     def _build_markers(self) -> None:
         """In / Out のトリムハンドル。
@@ -630,6 +836,9 @@ class Timeline(tk.Canvas):
             if value is None:
                 self._hide(items)
                 continue
+            if not self._visible_x(value):
+                self._hide(items)
+                continue
             x = self._x_for(value)
             self._place(items[0], (x, self.TRACK_TOP - 3, x, self.TRACK_BOTTOM + 3))
             self._move_bar(items[1:], x - 5, self.TRACK_TOP - 3, x + 5,
@@ -653,8 +862,14 @@ class Timeline(tk.Canvas):
         x = self._x_for(self._position)
         line, head = items
         try:
+            if not self._visible_x(self._position):
+                self.itemconfigure(line, state="hidden")
+                self.itemconfigure(head, state="hidden")
+                return
             self.coords(line, x, self.RIBBON_TOP - 2, x, self.TRACK_BOTTOM + 6)
             self.coords(head, x - 5, self.RIBBON_TOP - 6, x + 5, self.RIBBON_TOP + 4)
+            self.itemconfigure(line, state="normal")
+            self.itemconfigure(head, state="normal")
         except tk.TclError:
             self.redraw()
 
@@ -672,7 +887,12 @@ class Timeline(tk.Canvas):
         self._scrubbing = True
         if self._on_scrub:
             self._on_scrub(True)
-        self._seek_to(event.x)
+        # シーンの切り替わりの近くを押したら、その位置へぴたりと合わせる
+        scene = self.scene_near(event.x) if event.y <= self.TRACK_BOTTOM + 2 else None
+        if scene is not None:
+            self._seek_seconds(scene)
+        else:
+            self._seek_to(event.x)
 
     def _on_drag(self, event) -> None:
         if self._scrubbing:
@@ -686,10 +906,50 @@ class Timeline(tk.Canvas):
             self._on_scrub(False)
 
     def _seek_to(self, x: float) -> None:
-        seconds = self._time_for(x)
+        self._seek_seconds(self._time_for(x))
+
+    def _seek_seconds(self, seconds: float) -> None:
         self.set_position(seconds)
         if self._on_seek:
             self._on_seek(seconds)
+
+    def _on_motion(self, event) -> None:
+        """シーンマーカーの上では指のカーソルにして「押せる」ことを示す。"""
+        over = (event.y <= self.TRACK_BOTTOM + 2
+                and self.scene_near(event.x) is not None)
+        wanted = "hand2" if over else ""
+        try:
+            if str(self.cget("cursor")) != wanted:
+                self.configure(cursor=wanted)
+        except tk.TclError:
+            pass
+
+    def _on_context_click(self, event) -> str:
+        if self._duration <= 0 or self._on_context is None:
+            return "break"
+        scene = self.scene_near(event.x)
+        seconds = scene if scene is not None else self._time_for(event.x)
+        self._on_context(seconds, event.x_root, event.y_root)
+        return "break"
+
+    def _on_wheel(self, event, zoom: bool = False, pan: bool = False,
+                  delta: Optional[int] = None) -> str:
+        """ホイール / トラックパッド。修飾キー付きで拡大縮小、無しで横移動。"""
+        if self._duration <= 0:
+            return ""
+        if delta is None:
+            raw = getattr(event, "delta", 0) or 0
+            # Windows は 1 段 120、macOS は小さな値が細かく届く
+            delta = raw / 120.0 if abs(raw) >= 120 else (1 if raw > 0 else -1 if raw < 0 else 0)
+        if not delta:
+            return "break"
+        if zoom:
+            self.zoom(ZOOM_STEP ** delta, anchor=self._time_for(event.x))
+            return "break"
+        if self.zoomed:
+            self.pan(-0.1 * delta)
+            return "break"
+        return ""
 
     def _clip_index_at(self, x: float) -> Optional[int]:
         for index, (start, end) in enumerate(self._clips):

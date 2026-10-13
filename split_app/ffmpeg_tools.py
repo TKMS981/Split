@@ -677,6 +677,18 @@ def hardware_encoder_label(name: str) -> str:
     return name
 
 
+_FILTER_LINE_RE = re.compile(r"^\s*[A-Z.]{2,3}\s+(\S+)\s+\S+->\S+", re.MULTILINE)
+
+
+def listed_filters(ffmpeg: str) -> set:
+    """`ffmpeg -filters` に載っているフィルター名 (シーン検出の可否の確認用)。"""
+    raw = run_capped([ffmpeg, "-hide_banner", "-filters"], timeout=15,
+                     name="ffmpeg (フィルター一覧)")
+    if raw is None:
+        return set()
+    return set(_FILTER_LINE_RE.findall(raw.decode("utf-8", "replace")))
+
+
 def listed_encoders(ffmpeg: str) -> set:
     """`ffmpeg -encoders` に載っている映像エンコーダー名。"""
     try:
@@ -1211,8 +1223,11 @@ def run_ffmpeg(
     on_progress: Optional[Callable[[float], None]] = None,
     cancel_event: Optional[threading.Event] = None,
     hang_timeout: Optional[float] = None,
+    low_priority: bool = False,
 ) -> FFmpegResult:
     """ffmpeg を実行し、進捗 (0.0-1.0) を on_progress へ通知する。
+
+    low_priority=True なら優先度を下げる (プロキシ生成など裏方の処理向け)。
 
     -progress pipe:1 の out_time を読み取って進捗率に変換する。
     cancel_event がセットされたらプロセスを停止する。
@@ -1239,6 +1254,8 @@ def run_ffmpeg(
     except OSError as exc:
         result.log = "ffmpeg を起動できませんでした: {}".format(exc)
         return result
+    if low_priority:
+        lower_priority(proc)
 
     def _drain_stderr() -> None:
         try:

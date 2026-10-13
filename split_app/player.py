@@ -22,13 +22,14 @@ import threading
 import time
 from typing import Optional, Tuple
 
+import numpy as np
 from PIL import Image
 
 from .audio import AudioTrack
 from .config import (CATCHUP_COOLDOWN, CATCHUP_LEAD_DEFAULT,
                      CATCHUP_THRESHOLD)
 from .ffmpeg_tools import VideoInfo
-from .video_source import BaseVideoSource, open_video
+from .video_source import BaseVideoSource, ProxyFileSource, open_video
 
 _log = logging.getLogger("split.player")
 
@@ -36,6 +37,74 @@ try:  # 縮小は cv2 の方が速い。無ければ PIL で代替する。
     import cv2 as _cv2
 except Exception:  # pragma: no cover - 環境依存
     _cv2 = None
+
+
+# 差分描画 ---------------------------------------------------------------
+# 前に渡したフレームから変わった矩形だけを UI へ知らせる。UI はその部分だけを
+# Tk の画像へ転送し、変化が無ければ転送そのものを省く (1080p で全面転送は
+# 約 4.7ms、1/16 の矩形なら約 1ms、変化なしは 0)。
+DIRTY_BLOCK = 16            # 矩形はこの単位に広げる (Tk 側の作業画像を使い回すため)
+DIRTY_FULL_RATIO = 0.5      # 変化がこれ以上の面積なら全面を転送したほうが速い
+DIRTY_KEY = "split_dirty"   # Image.info に載せる (基準の番号, この番号, 矩形)
+
+Box = Optional[Tuple[int, int, int, int]]   # None = 全面, () = 変化なし
+
+
+def changed_box(previous: Optional[np.ndarray], current: np.ndarray,
+                block: int = DIRTY_BLOCK, full_ratio: float = DIRTY_FULL_RATIO):
+    """2 枚の RGB 配列で変わった画素を囲む矩形 (x0, y0, x1, y1)。
+
+    変化なしは ()、全面 (大きさ違い・変化が広すぎる) は None。
+    矩形は block 単位に外へ広げる。
+
+    デコードスレッドで毎フレーム呼ぶので軽くしてある。まず行ごとに 8 バイト
+    単位で比べ (要素数が 1/8)、ほぼ全行が変わっていれば (普通の動画はほぼ
+    これ) 列は調べずに全面と返す。列は変わった行の帯の中だけ見る。
+    """
+    if previous is None or previous.shape != current.shape:
+        return None
+    height, width = current.shape[0], current.shape[1]
+    rows = _changed_rows(previous, current)
+    if not rows.any():
+        return ()
+    y0 = int(np.argmax(rows))
+    y1 = height - int(np.argmax(rows[::-1]))
+    y0, y1 = (y0 // block) * block, min(height, -(-y1 // block) * block)
+    if (y1 - y0) > 0.9 * height:
+        return None             # ほぼ全行が変わった (普通の動画): 列は見ずに全面
+
+    band = previous[y0:y1] != current[y0:y1]
+    cols = band.any(axis=(0, 2)) if band.ndim == 3 else band.any(axis=0)
+    x0 = int(np.argmax(cols))
+    x1 = width - int(np.argmax(cols[::-1]))
+    x0, x1 = (x0 // block) * block, min(width, -(-x1 // block) * block)
+    if (x1 - x0) * (y1 - y0) > full_ratio * width * height:
+        return None
+    return (x0, y0, x1, y1)
+
+
+def _changed_rows(previous: np.ndarray, current: np.ndarray) -> np.ndarray:
+    """行ごとに 1 画素でも違うか (bool の 1 次元配列)。"""
+    height = current.shape[0]
+    row_bytes = current.nbytes // height if height else 0
+    if (row_bytes and row_bytes % 8 == 0 and previous.flags.c_contiguous
+            and current.flags.c_contiguous):
+        a = previous.reshape(height, -1).view(np.uint64)
+        b = current.reshape(height, -1).view(np.uint64)
+        return (a != b).any(axis=1)
+    return (previous.reshape(height, -1) != current.reshape(height, -1)).any(axis=1)
+
+
+def union_box(first, second):
+    """2 つの変化を合わせた矩形 (全面 None は全面のまま、() は無視)。"""
+    if first is None or second is None:
+        return None
+    if first == ():
+        return second
+    if second == ():
+        return first
+    return (min(first[0], second[0]), min(first[1], second[1]),
+            max(first[2], second[2]), max(first[3], second[3]))
 
 
 def _fit_size(src_w: int, src_h: int, box_w: int, box_h: int) -> Tuple[int, int]:
@@ -97,12 +166,20 @@ class PlaybackEngine:
         self._stop = threading.Event()
         self._playing = False
         self._seek_target: Optional[float] = None
+        # デコードスレッドに差し替えてもらう新しいフレーム供給 (プロキシ)
+        self._pending_source: Optional[BaseVideoSource] = None
+        self.proxy_path = ""
+        self._path = ""
         self._state_lock = threading.RLock()
         # 常に最新の 1 枚だけを保持する。古い未描画フレームは上書きで捨てる。
         self._frames: "queue.Queue[Tuple[float, Image.Image]]" = queue.Queue(maxsize=1)
         self._events: "queue.Queue[Tuple[str, object]]" = queue.Queue()
         self._display_size = (960, 540)
         self._position = 0.0
+        # 差分描画: 最後に渡したフレーム (表示サイズの RGB) とその番号
+        self._frame_seq = 0
+        self._last_array: Optional[np.ndarray] = None
+        self._last_seq = 0
 
         # 音声と同期用のクロック
         self.audio = AudioTrack()
@@ -132,6 +209,8 @@ class PlaybackEngine:
         呼び出し側でしか正しい尺が分からない場合に使う)。
         """
         self.close()
+        self.proxy_path = ""
+        self._path = path
         source, info = open_video(path, display_width=self._display_size[0],
                                   info=info)
         self._source = source
@@ -172,6 +251,10 @@ class PlaybackEngine:
         self._stop.set()
         thread, self._thread = self._thread, None
         source, self._source = self._source, None
+        with self._state_lock:
+            pending, self._pending_source = self._pending_source, None
+        if pending is not None:
+            pending.close()
         if source is not None:
             source.interrupt()
         if thread is not None and thread.is_alive():
@@ -185,6 +268,7 @@ class PlaybackEngine:
                 source.close()
         self._drain(self._frames)
         self._drain(self._events)
+        self._last_array = None       # 前の動画の最終フレームを抱えない
 
     @staticmethod
     def _drain(q: "queue.Queue") -> None:
@@ -254,6 +338,48 @@ class PlaybackEngine:
             # seek() ではなく refresh_frame() を使うのは、音声ストリームまで
             # 張り直すと再生中に音が途切れてしまうため。
             self.refresh_frame()
+
+    def use_proxy(self, path: str, size: Tuple[int, int]) -> bool:
+        """プレビューの映像を低解像度のプロキシファイルへ切り替える。
+
+        差し替えはデコードスレッドが次の区切りで行い、同じ位置から
+        続ける。音声は元ファイルのまま触らないので、再生中でも途切れない。
+        書き出しは呼び出し側が元ファイルから行うので、ここは関係しない。
+        """
+        if not self.is_loaded or self.info is None:
+            return False
+        try:
+            source = ProxyFileSource(path, self.info, size)
+        except Exception:
+            _log.exception("プロキシを開けませんでした: %s", path)
+            return False
+        self._queue_source(source)
+        self.proxy_path = path
+        return True
+
+    def use_original(self) -> bool:
+        """プロキシをやめて元ファイルのデコードへ戻す。"""
+        if not self.is_loaded or not self.proxy_path:
+            return False
+        try:
+            source, _info = open_video(self._path, display_width=self._display_size[0],
+                                       info=self.info)
+        except Exception:
+            _log.exception("元ファイルを開き直せませんでした: %s", self._path)
+            return False
+        self._queue_source(source)
+        self.proxy_path = ""
+        return True
+
+    def _queue_source(self, source: BaseVideoSource) -> None:
+        with self._state_lock:
+            old, self._pending_source = self._pending_source, source
+        if old is not None:
+            old.close()
+
+    @property
+    def using_proxy_file(self) -> bool:
+        return isinstance(self._source, ProxyFileSource)
 
     # ------------------------------------------------------------------
     # 操作
@@ -354,6 +480,7 @@ class PlaybackEngine:
     # ------------------------------------------------------------------
     def _run(self) -> None:
         while not self._stop.is_set():
+            self._swap_pending_source()
             source = self._source
             if source is None:
                 break
@@ -422,6 +549,23 @@ class PlaybackEngine:
             # 次のフレームを読むまで原寸のフレームを抱えたままにしない
             # (1080p で 6MB、プロキシ無しの 4K なら 25MB ある)
             frame = image = None
+
+    def _swap_pending_source(self) -> None:
+        """use_proxy() で頼まれた差し替えを行う (デコードスレッドで呼ぶ)。"""
+        with self._state_lock:
+            pending, self._pending_source = self._pending_source, None
+            if pending is None:
+                return
+            if self._source is None or self._stop.is_set():
+                pending.close()
+                return
+            old, self._source = self._source, pending
+            # 差し替えた供給はまだどこも指していないので、今の位置から始めさせる
+            if self._seek_target is None:
+                self._seek_target = self._position
+        # 古い ffmpeg の後片付けで再生を待たせない
+        threading.Thread(target=old.close, name="split-decoder-close",
+                         daemon=True).start()
 
     def _report_stall(self, source) -> None:
         """デコーダーの ffmpeg が固まって watchdog に止められたことを UI へ知らせる。"""
@@ -534,23 +678,44 @@ class PlaybackEngine:
             return None
 
     def _publish(self, position: float, image: Image.Image) -> None:
-        """完成した画像をキューへ渡す (常に最新の 1 枚だけを残す)。"""
+        """完成した画像をキューへ渡す (常に最新の 1 枚だけを残す)。
+
+        前に渡した画像からの変化 (矩形) を image.info に添える。UI はそれを
+        見て、変わった部分だけを転送する。
+        """
         self._position = position
         self._last_emit = time.perf_counter()
         self.emitted_frames += 1
+        self._mark_dirty(image)
         try:
             self._frames.put_nowait((position, image))
         except queue.Full:
-            # 未描画の古いフレームは捨てて、常に最新だけを残す
+            # 未描画の古いフレームは捨てて、常に最新だけを残す。捨てた分の
+            # 変化も描かれていないので、矩形を合わせて基準をそちらへ戻す
             try:
-                self._frames.get_nowait()
+                _old_position, old_image = self._frames.get_nowait()
                 self.dropped_frames += 1
+                old_mark = old_image.info.get(DIRTY_KEY)
+                mark = image.info.get(DIRTY_KEY)
+                if old_mark and mark:
+                    image.info[DIRTY_KEY] = (old_mark[0], mark[1],
+                                             union_box(old_mark[2], mark[2]))
             except queue.Empty:
                 pass
             try:
                 self._frames.put_nowait((position, image))
             except queue.Full:
                 pass
+
+    def _mark_dirty(self, image: Image.Image) -> None:
+        try:
+            array = np.asarray(image)
+            box = changed_box(self._last_array, array)
+        except Exception:
+            array, box = None, None
+        self._frame_seq += 1
+        image.info[DIRTY_KEY] = (self._last_seq, self._frame_seq, box)
+        self._last_array, self._last_seq = array, self._frame_seq
 
     def _emit(self, frame) -> None:
         """シーク時など、タイミング制御なしで 1 枚出したいときに使う。"""

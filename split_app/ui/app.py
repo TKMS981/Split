@@ -27,9 +27,11 @@ except Exception:  # pragma: no cover - 環境依存
 
 from .. import logger as crash_log
 from .. import notifier
+from .. import proxy as proxy_mod
 from .. import playlist as playlist_mod
 from .. import project as project_mod
-from ..analysis import MediaAnalyzer, nearest_keyframe
+from ..analysis import (MediaAnalyzer, SceneAnalyzer, adjacent_scene,
+                        nearest_keyframe, scene_bounds)
 from ..clips import SORT_MODES, SORT_TIME, Clip, ClipList, render_name, template_error
 from ..config import (APP_NAME, APP_VERSION, AUDIO_BOTH, AUDIO_MODES, COLORS,
                       DEFAULT_NAME_TEMPLATE, ENCODER_AUTO, ENCODER_AUTO_LABEL,
@@ -48,7 +50,7 @@ from ..ffmpeg_tools import (CropRect, ExportSettings, FFmpegNotFound,
                             detect_hardware_encoders, find_ffmpeg,
                             hardware_encoder_label, popen_hidden,
                             require_ffmpeg)
-from ..player import PlaybackEngine
+from ..player import DIRTY_KEY, PlaybackEngine
 from ..power import SleepInhibitor
 from ..timecode import format_duration, format_timecode, parse_timecode
 from ..video_source import VideoOpenError
@@ -108,6 +110,14 @@ class SplitApp(_RootWindow):
         # 再生中はサムネイルの並列取り出しを控えて、再生のデコードを優先する
         self.analyzer = MediaAnalyzer(busy=lambda: self.engine.is_playing)
         self.waveform = WaveformAnalyzer()
+        self.proxy_builder = proxy_mod.ProxyBuilder()
+        self.scene_analyzer = SceneAnalyzer()
+        self.scenes: List[float] = []
+        self._scene_state = ""          # "" / "waiting" / "running" / "done" / "failed"
+        self._scene_progress = 0.0
+        self._proxy_state = ""           # "" / "building" / "ready" / "failed"
+        self._proxy_progress = 0.0
+        self._proxy_request = None       # (元の入力, キー, VideoInfo)
         self.exporter: Optional[Exporter] = None
         # 書き出し中だけ OS のスリープを止め、進捗をタスクバー / Dock に出す
         self.power = SleepInhibitor()
@@ -144,6 +154,10 @@ class SplitApp(_RootWindow):
 
         self._photo = None
         self._photo_size = None
+        # 差分描画: 表示中の画像の番号と、部分転送用の作業画像 (大きさ別)
+        self._shown_seq = -1
+        self._scratch_photos: dict = {}
+        self._paint_stats = {"full": 0, "partial": 0, "skipped": 0}
         self._image_item = None
         self._canvas_center = (0, 0)
         self._shown_frames = 0
@@ -202,6 +216,8 @@ class SplitApp(_RootWindow):
         self.merge_var = tk.BooleanVar(value=self.settings.get("merge_clips", False))
         self.notify_var = tk.BooleanVar(value=self.settings.get("notify_export", True))
         self.loop_var = tk.BooleanVar(value=self.settings.get("loop", False))
+        self.proxy_var = tk.BooleanVar(value=self.settings.get("proxy_preview", True))
+        self.scene_var = tk.BooleanVar(value=self.settings.get("detect_scenes", True))
         self.clip_sort_var = tk.StringVar(
             value=self.settings.get("clip_sort", SORT_TIME))
         self.source_var = tk.StringVar(value="")
@@ -294,10 +310,40 @@ class SplitApp(_RootWindow):
                                   command=self._on_loop_toggle)
         view_menu.add_checkbutton(label="FPS を表示", variable=self.show_fps_var,
                                   command=self._on_fps_toggle)
+        view_menu.add_checkbutton(label="4K などは軽量プロキシでプレビュー",
+                                  variable=self.proxy_var,
+                                  command=self._on_proxy_toggle)
         view_menu.add_separator()
         view_menu.add_command(label="サイドパネルを開閉", command=self.toggle_sidebar)
         view_menu.add_command(label="設定…", command=self.toggle_settings)
         menubar.add_cascade(label="表示", menu=view_menu)
+
+        accel = "⌘" if sys.platform == "darwin" else "Ctrl+"
+        timeline_menu = tk.Menu(menubar, tearoff=0)
+        timeline_menu.add_command(label="拡大", accelerator=accel + "=",
+                                  command=lambda: self.timeline.zoom(2.0))
+        timeline_menu.add_command(label="縮小", accelerator=accel + "-",
+                                  command=lambda: self.timeline.zoom(0.5))
+        timeline_menu.add_command(label="全体を表示", accelerator=accel + "0",
+                                  command=lambda: self.timeline.zoom_to_fit())
+        timeline_menu.add_separator()
+        timeline_menu.add_command(label="前のシーンへ", accelerator="[",
+                                  command=lambda: self.jump_scene(-1))
+        timeline_menu.add_command(label="次のシーンへ", accelerator="]",
+                                  command=lambda: self.jump_scene(1))
+        timeline_menu.add_command(label="現在のシーンを In/Out に設定",
+                                  command=lambda: self.scene_to_range())
+        timeline_menu.add_command(label="現在のシーンをクリップに追加", accelerator="Shift+S",
+                                  command=lambda: self.scene_to_clip())
+        timeline_menu.add_command(label="全シーンをクリップに追加",
+                                  command=self.all_scenes_to_clips)
+        timeline_menu.add_separator()
+        timeline_menu.add_checkbutton(label="シーンの切り替わりを自動検出",
+                                      variable=self.scene_var,
+                                      command=self._on_scene_toggle)
+        timeline_menu.add_command(label="シーン検出をやり直す",
+                                  command=lambda: self._start_scenes(force=True))
+        menubar.add_cascade(label="タイムライン", menu=timeline_menu)
 
         help_menu = tk.Menu(menubar, tearoff=0)
         help_menu.add_command(label="キーボードショートカット", command=self.show_shortcuts)
@@ -410,7 +456,8 @@ class SplitApp(_RootWindow):
 
         self.timeline = Timeline(
             frame, on_seek=self._on_timeline_seek, on_scrub=self._on_scrub,
-            on_clip_select=self._select_clip_index)
+            on_clip_select=self._select_clip_index,
+            on_context=self._on_timeline_context)
         self.timeline.grid(row=0, column=0, sticky="ew", padx=(PAD_SECTION - 14, 0),
                            pady=(4, 0))
 
@@ -993,6 +1040,17 @@ class SplitApp(_RootWindow):
             "<Command-S>": lambda e: self._guard(
                 lambda: self.save_project(as_new=True)),
             "<l>": lambda e: self._guard(self.toggle_loop),
+            "<bracketleft>": lambda e: self._guard(lambda: self.jump_scene(-1)),
+            "<bracketright>": lambda e: self._guard(lambda: self.jump_scene(1)),
+            "<S>": lambda e: self._guard(self.scene_to_clip),
+            "<Control-equal>": lambda e: self._guard(lambda: self.timeline.zoom(2.0)),
+            "<Command-equal>": lambda e: self._guard(lambda: self.timeline.zoom(2.0)),
+            "<Control-plus>": lambda e: self._guard(lambda: self.timeline.zoom(2.0)),
+            "<Command-plus>": lambda e: self._guard(lambda: self.timeline.zoom(2.0)),
+            "<Control-minus>": lambda e: self._guard(lambda: self.timeline.zoom(0.5)),
+            "<Command-minus>": lambda e: self._guard(lambda: self.timeline.zoom(0.5)),
+            "<Control-0>": lambda e: self._guard(lambda: self.timeline.zoom_to_fit()),
+            "<Command-0>": lambda e: self._guard(lambda: self.timeline.zoom_to_fit()),
             "<Control-e>": lambda e: self._guard(self.start_export),
             "<Command-e>": lambda e: self._guard(self.start_export),
         }
@@ -1655,6 +1713,11 @@ class SplitApp(_RootWindow):
             parts=([(part.path, part.start) for part in new_playlist.parts]
                    if new_playlist is not None and new_playlist.is_multi else None))
         self._start_waveform()
+        self._start_proxy(source_path, paths, info)
+        self._scene_paths = list(paths)
+        self.scenes = []
+        self.timeline.set_scenes([])
+        self._start_scenes()
 
         label = self._source_label()
         self.title("{} — {}".format(APP_NAME, label))
@@ -2640,6 +2703,7 @@ class SplitApp(_RootWindow):
         """
         self._tick += 1
         steps = [self._poll_engine, self._poll_analyzer, self._poll_waveform,
+                 self._poll_proxy, self._poll_scenes,
                  self._poll_exporter, self._poll_instance, self._poll_crashes,
                  self._run_pending_gc, self._update_fps_readout]
         if self._tick % 12 == 0:      # 約 0.5 秒ごと
@@ -2792,6 +2856,250 @@ class SplitApp(_RootWindow):
             return
         self._set_status("{} はすでに起動しています。このウィンドウをお使いください。".format(APP_NAME))
 
+    # ------------------------------------------------------------------
+    # プレビュー用プロキシ
+    # ------------------------------------------------------------------
+    def _start_proxy(self, source_path: str, paths: Sequence[str], info) -> None:
+        """高解像度の動画なら、プレビュー用の軽いプロキシを用意する。
+
+        作成済みならすぐ切り替え、無ければ裏で作り始める。プレビューは
+        できあがるまで元ファイル (GPU デコード + ffmpeg 側の縮小) で動く。
+        書き出しは常に元ファイルから行う。
+        """
+        self.proxy_builder.cancel()
+        self.scene_analyzer.cancel()
+        self._proxy_state = ""
+        self._proxy_progress = 0.0
+        self._proxy_request = None
+        if not proxy_mod.enabled() or not proxy_mod.wanted(info):
+            return
+        self._proxy_request = (source_path, proxy_mod.cache_key(paths), info)
+        if self.proxy_var.get():
+            self._run_proxy_request()
+
+    def _run_proxy_request(self) -> None:
+        if self._proxy_request is None:
+            return
+        source_path, key, info = self._proxy_request
+        ready = proxy_mod.cached(key)
+        if ready:
+            self._switch_to_proxy(ready, announce=False)
+            return
+        self._proxy_state = "building"
+        self._proxy_progress = 0.0
+        self.proxy_builder.start(source_path, key, info)
+        self._update_analysis_label()
+
+    def _switch_to_proxy(self, path: str, announce: bool = True) -> None:
+        info = self._proxy_request[2] if self._proxy_request else None
+        if info is None or not self.engine.use_proxy(
+                path, proxy_mod.proxy_size(info.width, info.height)):
+            self._proxy_state = "failed"
+        else:
+            self._proxy_state = "ready"
+            if self._scene_state == "waiting":
+                self._start_scenes()        # 軽いプロキシで解析する
+            if announce:
+                self._set_status("プレビューを軽量プロキシに切り替えました"
+                                 "（書き出しは元の画質のままです）。")
+        self._update_analysis_label()
+
+    def _poll_proxy(self) -> None:
+        while True:
+            event = self.proxy_builder.poll_event()
+            if event is None:
+                return
+            kind, payload = event
+            if kind == "progress":
+                self._proxy_progress = float(payload)
+            elif kind == "ready":
+                if self.proxy_var.get():
+                    self._switch_to_proxy(str(payload))
+            elif kind == "failed":
+                self._proxy_state = "failed"
+                if self._scene_state == "waiting":
+                    self._start_scenes()    # 元ファイルで解析する
+                self._set_status("プレビュー用プロキシを作れませんでした。"
+                                 "元のファイルでプレビューを続けます。")
+            self._update_analysis_label()
+
+    # ------------------------------------------------------------------
+    # シーンチェンジ
+    # ------------------------------------------------------------------
+    def _start_scenes(self, force: bool = False) -> None:
+        """シーンの切り替わりを裏で検出する。
+
+        プロキシを作っている最中なら、できあがるのを待ってそちらで解析する
+        (720p の H.264 は 4K の元ファイルより桁違いに速くデコードできる。
+        時間軸は元と同じであることを確かめてある)。結果はキャッシュする。
+        """
+        self.scene_analyzer.cancel()
+        self._scene_progress = 0.0
+        if not self.scene_var.get() or not self.engine.is_loaded or not self.source_path:
+            self._scene_state = ""
+            self._update_analysis_label()
+            return
+        if self._proxy_state == "building" and not force:
+            self._scene_state = "waiting"
+            return
+
+        paths = getattr(self, "_scene_paths", None) or list(self.source_paths)
+        key = proxy_mod.cache_key(paths)
+        if self._proxy_state == "ready" and self.engine.proxy_path:
+            parts = [(self.engine.proxy_path, 0.0, self.engine.duration)]
+            use_hwaccel = False         # 小さな H.264 は GPU を使わないほうが速い
+        elif self.playlist is not None and self.playlist.is_multi:
+            parts = [(part.path, part.start, part.duration)
+                     for part in self.playlist.parts]
+            use_hwaccel = True
+        else:
+            parts = [(self.source_path, 0.0, self.engine.duration)]
+            use_hwaccel = True
+        # やり直しのときはキャッシュを読まない (結果は同じキーへ書き直す)
+        cached = self.scene_analyzer.start(parts, cache_key=key, use_hwaccel=use_hwaccel,
+                                           use_cache=not force)
+        if cached is not None:
+            self._apply_scenes(cached, done=True)
+            return
+        self._scene_state = "running"
+        self._update_analysis_label()
+
+    def _poll_scenes(self) -> None:
+        while True:
+            event = self.scene_analyzer.poll_event()
+            if event is None:
+                return
+            kind, payload = event
+            if kind == "scene_progress":
+                self._scene_progress = float(payload)
+            elif kind == "scenes":
+                self._apply_scenes(payload, done=False)
+            elif kind == "scenes_done":
+                if payload is None:
+                    self._scene_state = "failed"
+                    self._set_status("シーンの切り替わりを検出できませんでした。")
+                else:
+                    self._apply_scenes(payload, done=True)
+                    self._set_status("シーンの切り替わりを {} か所検出しました"
+                                     "（[ / ] で移動、右クリックでクリップ化）。".format(
+                                         len(self.scenes)))
+            self._update_analysis_label()
+
+    def _apply_scenes(self, scenes, done: bool) -> None:
+        self.scenes = [float(value) for value in scenes]
+        self.timeline.set_scenes(self.scenes)
+        if done:
+            self._scene_state = "done"
+        self._update_analysis_label()
+
+    def _on_scene_toggle(self) -> None:
+        if self.scene_var.get():
+            self._start_scenes()
+        else:
+            self.scene_analyzer.cancel()
+            self._scene_state = ""
+            self.scenes = []
+            self.timeline.set_scenes([])
+            self._update_analysis_label()
+
+    def _scene_at(self, seconds: Optional[float] = None) -> Optional[Tuple[float, float]]:
+        if not self.engine.is_loaded:
+            return None
+        if seconds is None:
+            seconds = self.engine.position
+        return scene_bounds(self.scenes, seconds, self.engine.duration)
+
+    def jump_scene(self, direction: int) -> None:
+        """前 / 次のシーンの切り替わりへ移動する。"""
+        if not self.engine.is_loaded:
+            return
+        if not self.scenes:
+            self._set_status("シーンの切り替わりがまだありません"
+                             "（タイムライン → シーン検出）。")
+            return
+        target = adjacent_scene(self.scenes, self.engine.position, direction,
+                                self.engine.duration)
+        if target is None:
+            self._set_status("これより{}にシーンはありません。".format(
+                "後" if direction > 0 else "前"))
+            return
+        self.engine.seek(target)
+        self.timeline.set_position(target)
+        self._set_status("シーン {} / {}  {}".format(
+            self.scenes.index(target) + 1 if target in self.scenes else 0,
+            len(self.scenes), format_timecode(target)))
+
+    def scene_to_range(self, seconds: Optional[float] = None) -> Optional[Tuple[float, float]]:
+        """シーンの範囲をそのまま In/Out にする (キーフレーム吸着はしない)。"""
+        bounds = self._scene_at(seconds)
+        if bounds is None:
+            return None
+        self.in_point, self.out_point = bounds
+        self._sync_in_out()
+        self._set_status("シーンを In/Out に設定しました: {} – {}".format(
+            format_timecode(bounds[0]), format_timecode(bounds[1])))
+        return bounds
+
+    def scene_to_clip(self, seconds: Optional[float] = None) -> None:
+        """シーンの範囲をクリップとしてリストに追加する。"""
+        if self.scene_to_range(seconds) is not None:
+            self.add_clip()
+
+    def all_scenes_to_clips(self) -> None:
+        if not self.engine.is_loaded or not self.scenes:
+            self._set_status("シーンの切り替わりがまだありません。", error=True)
+            return
+        edges = [0.0] + list(self.scenes) + [self.engine.duration]
+        added = 0
+        for start, end in zip(edges, edges[1:]):
+            clip = Clip(start, end)
+            if clip.validate(self.engine.duration):
+                continue
+            self.clips.add(clip)
+            added += 1
+        if self.mode_var.get() != MODE_BATCH:
+            self.mode_var.set(MODE_BATCH)
+            self._on_mode_change(MODE_BATCH)
+        self._refresh_clip_table()
+        self._set_status("{} 個のシーンをクリップに追加しました。".format(added))
+
+    def _on_timeline_context(self, seconds: float, x_root: int, y_root: int) -> None:
+        """タイムラインの右クリック: その位置のシーンに対する操作。"""
+        menu = tk.Menu(self, tearoff=0)
+        start, end = scene_bounds(self.scenes, seconds, self.engine.duration)
+        label = "{} – {}".format(format_timecode(start), format_timecode(end))
+        if self.scenes:
+            menu.add_command(label="このシーンの先頭へジャンプ",
+                             command=lambda: (self.engine.seek(start),
+                                              self.timeline.set_position(start)))
+            menu.add_command(label="このシーンを In/Out に設定  ({})".format(label),
+                             command=lambda: self.scene_to_range(seconds))
+            menu.add_command(label="このシーンをクリップに追加",
+                             command=lambda: self.scene_to_clip(seconds))
+            menu.add_separator()
+        menu.add_command(label="ここへ移動",
+                         command=lambda: (self.engine.seek(seconds),
+                                          self.timeline.set_position(seconds)))
+        menu.add_command(label="拡大", command=lambda: self.timeline.zoom(2.0, anchor=seconds))
+        menu.add_command(label="全体を表示", command=self.timeline.zoom_to_fit)
+        try:
+            menu.tk_popup(x_root, y_root)
+        finally:
+            menu.grab_release()
+
+    def _on_proxy_toggle(self) -> None:
+        if self.proxy_var.get():
+            self._set_status("プロキシプレビュー: ON")
+            if self._proxy_state not in ("building", "ready"):
+                self._run_proxy_request()
+        else:
+            self.proxy_builder.cancel()
+            if self._proxy_state == "ready":
+                self.engine.use_original()
+            self._proxy_state = ""
+            self._set_status("プロキシプレビュー: OFF（元のファイルでプレビューします）")
+            self._update_analysis_label()
+
     def _on_fps_toggle(self) -> None:
         """FPS 表示スイッチの切り替え。"""
         if self.show_fps_var.get():
@@ -2847,7 +3155,12 @@ class SplitApp(_RootWindow):
         self._wave_ready = False
         if not self.show_wave_var.get() or not self.source_path:
             return
-        cached = self.waveform.start(self.source_path, self.engine.duration)
+        # 連結タイムラインはリストファイルが毎回作り直されるので、元ファイル群の
+        # 識別子でキャッシュを引く (以前はここが毎回外れていた)
+        identity = (self.playlist.identity()
+                    if self.playlist is not None and self.playlist.is_multi else "")
+        cached = self.waveform.start(self.source_path, self.engine.duration,
+                                     identity=identity)
         if cached is not None:
             self.timeline.set_waveform(cached)
             self._wave_ready = True
@@ -2896,6 +3209,16 @@ class SplitApp(_RootWindow):
             parts.append("サムネ {}".format(count))
         if self._wave_ready:
             parts.append("波形")
+        scene_state = getattr(self, "_scene_state", "")
+        if scene_state == "running":
+            parts.append("シーン検出 {:.0f}%".format(self._scene_progress * 100))
+        elif scene_state == "done" and self.scenes:
+            parts.append("シーン {}".format(len(self.scenes)))
+        proxy_state = getattr(self, "_proxy_state", "")
+        if proxy_state == "building":
+            parts.append("プロキシ {:.0f}%".format(self._proxy_progress * 100))
+        elif proxy_state == "ready":
+            parts.append("プロキシ使用中")
         if not parts:
             self.analysis_var.set("ファイルを解析中…")
         else:
@@ -2912,7 +3235,23 @@ class SplitApp(_RootWindow):
         * 位置合わせ (coords) はサイズ変更時にだけ行う (_sync_canvas_size)
         * winfo_width() などの Tcl 呼び出しを毎フレーム行わない
         """
+        mark = getattr(image, "info", {}).get(DIRTY_KEY)
         try:
+            if (mark is not None and self._photo is not None
+                    and self._image_item is not None
+                    and self._photo_size == image.size
+                    and mark[0] == self._shown_seq):
+                # 表示中の画像からの差分だけが届いた
+                box = mark[2]
+                if box == ():
+                    self._paint_stats["skipped"] += 1     # 変化なし: 転送しない
+                    self._shown_seq = mark[1]
+                    return
+                if box is not None:
+                    self._paste_region(image, box)
+                    self._paint_stats["partial"] += 1
+                    self._shown_seq = mark[1]
+                    return
             if (self._photo is None or self._image_item is None
                     or self._photo_size != image.size):
                 # 大きさが変わったら作り直す。先にキャンバスのアイテムと古い
@@ -2931,14 +3270,37 @@ class SplitApp(_RootWindow):
                 self._sync_crop_overlay()
             else:
                 self._photo.paste(image)
+            self._paint_stats["full"] += 1
+            self._shown_seq = mark[1] if mark is not None else -1
         except Exception:
             self._photo = None
             self._image_item = None
+            self._shown_seq = -1
+
+    def _paste_region(self, image, box) -> None:
+        """変わった矩形だけを表示中の Tk 画像へ写す。
+
+        PIL の ImageTk.PhotoImage.paste は全面しか書き換えられないので、
+        矩形と同じ大きさの作業用画像へ貼ってから Tk の photo copy で
+        表示中の画像の該当位置へ写す。作業用画像は大きさごとに使い回す
+        (矩形は DIRTY_BLOCK 単位なので、大きさの種類は限られる)。
+        """
+        x0, y0, x1, y1 = box
+        size = (x1 - x0, y1 - y0)
+        scratch = self._scratch_photos.pop(size, None)
+        if scratch is None:
+            scratch = ImageTk.PhotoImage("RGB", size, master=self.canvas)
+        self._scratch_photos[size] = scratch          # 最近使った順に並べ直す
+        while len(self._scratch_photos) > 6:
+            self._scratch_photos.pop(next(iter(self._scratch_photos)))
+        scratch.paste(image.crop(box))
+        self.canvas.tk.call(str(self._photo), "copy", str(scratch), "-to", x0, y0)
 
     def _draw_placeholder(self, dropping: bool = False) -> None:
         self.canvas.delete("all")
         self._image_item = None
         self._photo = None
+        self._shown_seq = -1
         width = max(self.canvas.winfo_width(), 1)
         height = max(self.canvas.winfo_height(), 1)
 
@@ -3116,6 +3478,8 @@ class SplitApp(_RootWindow):
             "video_encoder": self.encoder_preference(),
             "theme": self.theme_var.get(),
             "show_fps": bool(self.show_fps_var.get()),
+            "proxy_preview": bool(self.proxy_var.get()),
+            "detect_scenes": bool(self.scene_var.get()),
             "show_waveform": bool(self.show_wave_var.get()),
             "name_template": self.name_template_var.get().strip()
                              or DEFAULT_NAME_TEMPLATE,
@@ -3141,6 +3505,7 @@ class SplitApp(_RootWindow):
         self._frame_job = self._state_job = None
 
         self.analyzer.cancel()
+        self.proxy_builder.cancel()
         self.waveform.cancel()
         self.engine.close()
         if self.playlist is not None:
