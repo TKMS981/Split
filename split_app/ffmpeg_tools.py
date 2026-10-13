@@ -15,6 +15,7 @@ import shutil
 import subprocess
 import sys
 import threading
+import time
 from collections import deque
 from dataclasses import dataclass, field, replace
 from pathlib import Path
@@ -23,7 +24,7 @@ from typing import Callable, Dict, List, Optional, Sequence, Tuple
 from . import watchdog
 from .config import (AUDIO_BOTH, AUDIO_ONLY_SPECS, AUDIO_VIDEO_ONLY,
                      ENCODER_AUTO, ENCODER_CPU, ENCODER_CPU_LABEL,
-                     EXPORT_HANG_TIMEOUT, GIF_FPS,
+                     EXPORT_HANG_TIMEOUT, GIF_FPS, STREAM_HANG_TIMEOUT,
                      GIF_WIDTH, PRESET_GIF, PRESET_HEIGHTS, PRESET_ORIGINAL,
                      SAME_AS_SOURCE, resource_dir)
 
@@ -135,6 +136,166 @@ def run_background(cmd: Sequence[str], timeout: float = 120.0,
         stdout, stderr = b"", b""
     return subprocess.CompletedProcess(list(cmd), proc.returncode or 0,
                                        stdout, stderr)
+
+
+# 出力の受け取り ---------------------------------------------------------------
+# 巨大な動画 (1 本 10GB 超) を解析すると、パケット一覧などの出力も大きくなる。
+# communicate() で丸ごと受け取らず、行単位で読むか上限付きで受け取る。
+MAX_LINE_BYTES = 64 * 1024            # 1 行の上限 (超えた行は読み捨てる)
+MAX_CAPTURE_BYTES = 4 * 1024 * 1024   # メタ情報として受け取る出力の上限
+_READ_CHUNK = 64 * 1024
+
+
+@dataclass
+class StreamResult:
+    """read_lines() の結果。"""
+
+    returncode: Optional[int] = None
+    lines: int = 0             # on_line へ渡した行数
+    bad_lines: int = 0         # on_line が例外を出した (解釈できなかった) 行数
+    long_lines: int = 0        # 長すぎて読み捨てた行数
+    hung: bool = False         # 無応答で止めた
+    cancelled: bool = False    # 中止要求で止めた
+    error: str = ""            # 起動や読み取りの失敗
+
+    @property
+    def ok(self) -> bool:
+        return not (self.hung or self.cancelled or self.error)
+
+
+def read_lines(cmd: Sequence[str], on_line: Callable[[str], None],
+               source: str = "stdout", name: str = "ffprobe",
+               hang_timeout: float = STREAM_HANG_TIMEOUT,
+               cancel_event: Optional[threading.Event] = None,
+               max_line_bytes: int = MAX_LINE_BYTES) -> StreamResult:
+    """外部プロセスの出力 (source = "stdout" / "stderr") を 1 行ずつ処理する。
+
+    出力全体をメモリに溜めないので、何十万行あっても使用量は一定で済む。
+    無応答は watchdog で検知して止め (出力が続いている限り時間制限は
+    かけない)、cancel_event がセットされればすぐ止める。on_line が例外を
+    出した行は数えるだけで飛ばし、残りの行の処理は続ける。
+    """
+    result = StreamResult()
+    pipes = {"stdout": subprocess.DEVNULL, "stderr": subprocess.DEVNULL}
+    pipes[source] = subprocess.PIPE
+    try:
+        proc = popen_hidden(cmd, **pipes)
+    except (OSError, ValueError) as exc:
+        result.error = str(exc)
+        return result
+    lower_priority(proc)
+    watch = watchdog.watch(proc, name, hang_timeout, cancel_event=cancel_event)
+    stream = getattr(proc, source)
+    try:
+        while True:
+            if cancel_event is not None and cancel_event.is_set():
+                break
+            line = stream.readline(max_line_bytes)
+            if not line:
+                break
+            watch.beat()
+            if len(line) >= max_line_bytes and not line.endswith(b"\n"):
+                # 改行の無い巨大な出力: 行末まで読み捨てて次へ進む
+                result.long_lines += 1
+                while line and not line.endswith(b"\n"):
+                    line = stream.readline(max_line_bytes)
+                    watch.beat()
+                continue
+            result.lines += 1
+            try:
+                on_line(line.decode("utf-8", "replace").rstrip("\r\n"))
+            except Exception:
+                result.bad_lines += 1
+    except (OSError, ValueError) as exc:
+        result.error = str(exc)
+    finally:
+        watch.close()
+        try:
+            stream.close()
+        except OSError:
+            pass
+        _finish(proc)
+    result.hung = watch.hung
+    result.cancelled = watch.cancelled or bool(
+        cancel_event is not None and cancel_event.is_set())
+    result.returncode = proc.returncode
+    if result.bad_lines or result.long_lines:
+        _log.warning("%s: 解釈できない行 %d / 長すぎる行 %d を飛ばしました",
+                     name, result.bad_lines, result.long_lines)
+    return result
+
+
+def run_capped(cmd: Sequence[str], source: str = "stdout",
+               timeout: float = 30.0, max_bytes: int = MAX_CAPTURE_BYTES,
+               name: str = "ffprobe") -> Optional[bytes]:
+    """出力を上限付きで受け取る (メタ情報の取得向け)。
+
+    timeout 秒で終わらないとき、または出力が max_bytes を超えたときは
+    異常とみなしてプロセスを止め、None を返す。
+    """
+    pipes = {"stdout": subprocess.DEVNULL, "stderr": subprocess.DEVNULL}
+    pipes[source] = subprocess.PIPE
+    try:
+        proc = popen_hidden(cmd, **pipes)
+    except (OSError, ValueError) as exc:
+        _log.warning("%s を起動できませんでした: %s", name, exc)
+        return None
+
+    expired = threading.Event()
+
+    def expire() -> None:
+        expired.set()
+        try:
+            proc.kill()     # 読み取りで待っているスレッドにも EOF が届く
+        except OSError:
+            pass
+
+    timer = threading.Timer(timeout, expire)
+    timer.daemon = True
+    timer.start()
+    stream = getattr(proc, source)
+    chunks: List[bytes] = []
+    size = 0
+    overflow = False
+    try:
+        while True:
+            data = stream.read1(_READ_CHUNK) if hasattr(stream, "read1") \
+                else stream.read(_READ_CHUNK)
+            if not data:
+                break
+            size += len(data)
+            if size > max_bytes:
+                overflow = True
+                break
+            chunks.append(data)
+    except (OSError, ValueError) as exc:
+        _log.warning("%s の出力を読めませんでした: %s", name, exc)
+        return None
+    finally:
+        timer.cancel()
+        try:
+            stream.close()
+        except OSError:
+            pass
+        _finish(proc)
+
+    if expired.is_set():
+        _log.warning("%s が %.0f 秒で終わらなかったため止めました", name, timeout)
+        return None
+    if overflow:
+        _log.warning("%s の出力が %d バイトを超えたため打ち切りました", name, max_bytes)
+        return None
+    return b"".join(chunks)
+
+
+def _finish(proc: subprocess.Popen) -> None:
+    """出力を読み終えたプロセスの終了を少し待ち、残っていれば止める。"""
+    try:
+        proc.wait(timeout=2)
+    except subprocess.TimeoutExpired:
+        terminate_process(proc)
+    except OSError:
+        pass
 
 
 def _executable_candidates(name: str) -> List[str]:
@@ -258,34 +419,54 @@ _LAYOUT_CHANNELS = {
 _FPS_RE = re.compile(r"([\d.]+)\s*fps")
 
 
-def probe(path: str) -> Optional[VideoInfo]:
+def probe(path: str, timeout: Optional[float] = None) -> Optional[VideoInfo]:
     """動画情報を取得する。
 
     ffprobe があればそれを使い、無ければ ffmpeg の出力を解析する
     (配布用の .app には ffprobe を同梱しないため)。
+
+    timeout を渡すと、二つの方法を合わせてその秒数で打ち切る
+    (壊れたファイルで ffprobe と ffmpeg の両方が待たされるのを防ぐ)。
+    省略時はそれぞれ 30 秒まで待つ。
     """
-    info = _probe_via_ffprobe(path)
+    if timeout is None:
+        info = _probe_via_ffprobe(path)
+        if info is not None:
+            return info
+        return _probe_via_ffmpeg(path)
+
+    deadline = time.monotonic() + timeout
+    info = _probe_via_ffprobe(path, timeout=timeout)
     if info is not None:
         return info
-    return _probe_via_ffmpeg(path)
+    remaining = deadline - time.monotonic()
+    if remaining < 1.0:
+        _log.warning("解析が時間内に終わりませんでした (%.0f 秒): %s", timeout, path)
+        return None
+    return _probe_via_ffmpeg(path, timeout=remaining)
 
 
-def _probe_via_ffmpeg(path: str) -> Optional[VideoInfo]:
+def _probe_via_ffmpeg(path: str, timeout: float = 30.0) -> Optional[VideoInfo]:
     """`ffmpeg -i` が標準エラーへ出す情報から必要な項目を拾う。"""
     ffmpeg = find_ffmpeg()
     if not ffmpeg:
         return None
-    try:
-        completed = run_hidden(
-            [ffmpeg, "-hide_banner"] + input_args(path) + ["-i", path],
-            stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, timeout=30)
-    except (OSError, subprocess.SubprocessError):
+    raw = run_capped([ffmpeg, "-hide_banner", "-nostdin"] + input_args(path)
+                     + ["-i", path], source="stderr", timeout=timeout,
+                     name="ffmpeg (メタ情報)")
+    if raw is None:
         return None
-
-    text = completed.stderr.decode("utf-8", "replace")
+    text = raw.decode("utf-8", "replace")
     if "Stream #" not in text:
         return None
+    try:
+        return _info_from_ffmpeg_text(path, text)
+    except Exception:       # 書式の違う出力でもアプリは止めない
+        _log.warning("ffmpeg の出力を解釈できませんでした: %s", path, exc_info=True)
+        return None
 
+
+def _info_from_ffmpeg_text(path: str, text: str) -> VideoInfo:
     info = VideoInfo(path=path)
     match = _DURATION_RE.search(text)
     if match:
@@ -329,23 +510,32 @@ def _probe_via_ffmpeg(path: str) -> Optional[VideoInfo]:
     return info
 
 
-def _probe_via_ffprobe(path: str) -> Optional[VideoInfo]:
+def _probe_via_ffprobe(path: str, timeout: float = 30.0) -> Optional[VideoInfo]:
     ffprobe = find_ffprobe()
     if not ffprobe:
         return None
+    # 使う項目だけを出させる。-show_streams だと DJI などのデータトラック
+    # (テレメトリ・タイムコード) やタグまで全部出てきて、出力が無駄に膨らむ。
     cmd = [
         ffprobe, "-v", "error",
-        "-show_entries", "format=duration,size,format_name",
-        "-show_streams",
+        "-show_entries",
+        "format=duration,size,format_name:"
+        "stream=codec_type,codec_name,width,height,avg_frame_rate,"
+        "r_frame_rate,duration,sample_rate,channels",
         "-of", "json",
     ] + input_args(path) + ["-i", path]
+    raw = run_capped(cmd, timeout=timeout, name="ffprobe (メタ情報)")
+    if raw is None:
+        return None
     try:
-        completed = run_hidden(
-            cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=30)
-        data = json.loads(completed.stdout.decode("utf-8", "replace") or "{}")
-    except (OSError, ValueError, subprocess.SubprocessError):
+        data = json.loads(raw.decode("utf-8", "replace") or "{}")
+        return _info_from_ffprobe(path, data)
+    except Exception:       # 想定外の形の JSON でもアプリは止めない
+        _log.warning("ffprobe の出力を解釈できませんでした: %s", path, exc_info=True)
         return None
 
+
+def _info_from_ffprobe(path: str, data: dict) -> VideoInfo:
     fmt = data.get("format", {})
     info = VideoInfo(path=path, format_name=fmt.get("format_name", ""))
     try:

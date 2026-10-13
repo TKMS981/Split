@@ -37,7 +37,7 @@ from ..config import (APP_NAME, APP_VERSION, AUDIO_BOTH, AUDIO_MODES, COLORS,
                       KEYFRAME_SNAP_TOLERANCE, MERGE_SUFFIX, MIN_CLIP_DURATION,
                       NAME_TEMPLATE_VARIABLES, ON_CLIP_TEXT, ON_IN_TEXT,
                       ON_OUT_TEXT, OPEN_FILETYPES, OUTPUT_CONTAINERS,
-                      POSTROLL_SECONDS, PRESET_GIF, PRESET_ORIGINAL,
+                      POSTROLL_SECONDS, PRESET_GIF, PRESET_ORIGINAL, PROBE_TIMEOUT,
                       PREROLL_SECONDS, REVIEW_TAIL_SECONDS, SAME_AS_SOURCE,
                       SUPPORTED_EXTENSIONS, THEME_SYSTEM, THEMES,
                       VIDEO_PRESETS, last_settings_recovery, load_settings,
@@ -53,7 +53,7 @@ from ..power import SleepInhibitor
 from ..timecode import format_duration, format_timecode, parse_timecode
 from ..video_source import VideoOpenError
 from ..waveform import WaveformAnalyzer
-from .dialogs import CrashDialog, ExportResultDialog, PlaylistDialog
+from .dialogs import CrashDialog, ExportResultDialog, PlaylistDialog, ProgressDialog
 from .taskbar import TaskbarProgress
 from .theme import (PAD_ITEM, PAD_SECTION, RADIUS_CARD, RADIUS_PILL, UI_FAMILY,
                     apply_window_icon, color, current_mode, font,
@@ -124,6 +124,8 @@ class SplitApp(_RootWindow):
         self.source_path: Optional[str] = None
         self.source_paths: List[str] = []
         self.playlist: Optional[playlist_mod.Playlist] = None
+        # 進捗ダイアログを出して裏で読み込んでいる最中か (二重の読み込みを防ぐ)
+        self._loading = False
         self.project_path: Optional[str] = None
         self.info = None
         self.in_point: Optional[float] = None
@@ -1503,7 +1505,49 @@ class SplitApp(_RootWindow):
 
     def load_folder(self, folder: str) -> None:
         """フォルダを走査し、並びを確認してから連続タイムラインにする。"""
-        found = playlist_mod.scan_folder(folder)
+        if self._loading:
+            self._set_status("読み込み中です。終わるまでお待ちください。", error=True)
+            return
+        sort_mode = self.settings.get("playlist_sort", playlist_mod.SORT_NAME)
+
+        def scan(report, cancel_event):
+            # ネットワークドライブや外付け HDD では一覧の取得や日時順の
+            # 並べ替え (ファイルごとの stat) だけでも時間がかかる
+            def found_some(count: int) -> None:
+                report("フォルダをスキャン中…",
+                       "{} 件の動画が見つかりました".format(count))
+
+            report("フォルダをスキャン中…", folder)
+            paths = playlist_mod.scan_folder(folder, on_progress=found_some,
+                                             cancel_event=cancel_event)
+            truncated = max(0, len(paths) - playlist_mod.MAX_PARTS)
+            paths = paths[:playlist_mod.MAX_PARTS]
+            # まずは名前・サイズ・日時だけの軽い一覧を作る。尺などの詳細は
+            # 並びを確定したあと build() で 1 本ずつ調べる
+            stats = playlist_mod.stat_files(
+                paths, cancel_event=cancel_event,
+                on_progress=lambda done, count: report(
+                    "ファイル一覧を作成中…", "{}/{} ファイル".format(done, count),
+                    done / count if count else None))
+            return playlist_mod.sort_paths(paths, sort_mode, stats), truncated, stats
+
+        dialog = ProgressDialog(self, "フォルダの読み込み", "フォルダをスキャン中…")
+        self._loading = True
+        try:
+            scanned = dialog.run(scan)
+        except playlist_mod.Cancelled:
+            scanned = None
+        except Exception as exc:
+            logging.getLogger("split").exception("フォルダの走査に失敗しました")
+            messagebox.showerror(APP_NAME, "フォルダを読み込めませんでした。\n\n{}".format(exc))
+            self._set_status("フォルダの読み込みに失敗しました。", error=True)
+            return
+        finally:
+            self._loading = False
+        if scanned is None:
+            self._set_status("フォルダの読み込みを取りやめました。")
+            return
+        found, truncated, stats = scanned
         if not found:
             messagebox.showwarning(APP_NAME, (
                 "このフォルダには対応する動画がありませんでした。\n\n{}\n\n"
@@ -1511,14 +1555,8 @@ class SplitApp(_RootWindow):
                     folder, " / ".join(e.lstrip(".").upper()
                                        for e in SUPPORTED_EXTENSIONS)))
             return
-        truncated = 0
-        if len(found) > playlist_mod.MAX_PARTS:
-            truncated = len(found) - playlist_mod.MAX_PARTS
-            found = found[:playlist_mod.MAX_PARTS]
 
-        sort_mode = self.settings.get("playlist_sort", playlist_mod.SORT_NAME)
-        found = playlist_mod.sort_paths(found, sort_mode)
-        chosen = PlaylistDialog(self, found, folder, sort_mode).show()
+        chosen = PlaylistDialog(self, found, folder, sort_mode, stats=stats).show()
         if not chosen:
             self._set_status("フォルダの読み込みを取りやめました。")
             return
@@ -1548,6 +1586,9 @@ class SplitApp(_RootWindow):
         if self.exporter is not None and self.exporter.is_alive():
             self._set_status("書き出し中は別の動画を読み込めません。", error=True)
             return False
+        if self._loading:
+            self._set_status("読み込み中です。終わるまでお待ちください。", error=True)
+            return False
         paths = [p for p in paths if p]
         if not paths:
             return False
@@ -1558,17 +1599,17 @@ class SplitApp(_RootWindow):
             self._set_status("読み込み中… {}".format(os.path.basename(paths[0])))
             self.update_idletasks()
         else:
-            def progress(done: int, total: int, name: str) -> None:
-                self._set_status("読み込み中… {}/{} {}".format(done + 1, total, name))
-                self.update_idletasks()
-
-            new_playlist = playlist_mod.build(paths, on_progress=progress)
-            if not len(new_playlist):
-                messagebox.showerror(APP_NAME, "読み込める動画がありませんでした。")
-                self._set_status("読み込みに失敗しました。", error=True)
+            self._loading = True
+            try:
+                built = self._build_playlist(paths)
+            finally:
+                self._loading = False
+            if built is None:
                 return False
-            source_path = new_playlist.concat_path()
-            info = new_playlist.media_info()
+            new_playlist, info = built
+            source_path = info.path
+            # 読み込めずに飛ばしたファイルは連結対象から外す (保存・書き出しにも使う)
+            paths = new_playlist.paths
 
         try:
             info = self.engine.load(source_path, info=info)
@@ -1608,7 +1649,11 @@ class SplitApp(_RootWindow):
         self.timeline.set_boundaries(
             new_playlist.boundaries() if new_playlist else [])
         self.analysis_var.set("解析中…")
-        self.analyzer.start(source_path, duration, self.engine.size)
+        self._keyframe_progress = None
+        self.analyzer.start(
+            source_path, duration, self.engine.size,
+            parts=([(part.path, part.start) for part in new_playlist.parts]
+                   if new_playlist is not None and new_playlist.is_multi else None))
         self._start_waveform()
 
         label = self._source_label()
@@ -1653,6 +1698,75 @@ class SplitApp(_RootWindow):
                 "読み込みました。I キーで In 点、O キーで Out 点を指定できます。")
         self._request_gc("動画の切り替え")
         return True
+
+    def _build_playlist(self, paths: Sequence[str]):
+        """各ファイルの尺を裏で調べ、連続タイムラインを組み立てる。
+
+        数十 GB の素材でもウィンドウが固まらないよう、解析はワーカー
+        スレッドで行い、その間は進捗ダイアログを出す。1 ファイルの解析は
+        PROBE_TIMEOUT 秒で打ち切り、読めなかったものは飛ばして知らせる。
+        成功すれば (Playlist, 連結後の VideoInfo)、だめなら None を返す。
+        """
+        total = len(paths)
+
+        def work(report, cancel_event):
+            def progress(done: int, count: int, name: str) -> None:
+                if done >= count:
+                    report("タイムラインを準備中…", "", None)
+                    return
+                report("フォルダを解析中… ({}/{} ファイル)".format(done + 1, count),
+                       name, done / count if count else None)
+
+            playlist = playlist_mod.build(paths, on_progress=progress,
+                                          cancel_event=cancel_event)
+            if not len(playlist):
+                return playlist, None
+            try:
+                # 連結リストの書き出しと合計サイズの集計もディスクに触るので裏で行う
+                return playlist, playlist.media_info()
+            except Exception:
+                playlist.close()
+                raise
+
+        dialog = ProgressDialog(
+            self, "動画の読み込み",
+            "フォルダを解析中… (1/{} ファイル)".format(total),
+            stall_after=PROBE_TIMEOUT + 10.0)
+        self._set_status("読み込み中… {} ファイル".format(total))
+        try:
+            result = dialog.run(work)
+        except playlist_mod.Cancelled:
+            result = None
+        except Exception as exc:
+            logging.getLogger("split").exception("連続タイムラインの構築に失敗しました")
+            messagebox.showerror(APP_NAME, "動画を読み込めませんでした。\n\n{}".format(exc))
+            self._set_status("読み込みに失敗しました。", error=True)
+            return None
+        if result is None:
+            self._set_status("読み込みを取りやめました。")
+            return None
+
+        playlist, info = result
+        if info is None:
+            message = "読み込める動画がありませんでした。"
+            if playlist.skipped:
+                message += "\n\n" + self._skipped_text(playlist.skipped)
+            messagebox.showerror(APP_NAME, message)
+            self._set_status("読み込みに失敗しました。", error=True)
+            return None
+        if playlist.skipped:
+            messagebox.showwarning(APP_NAME, (
+                "{} 件のファイルを読み込めなかったため、外して連結しました。\n\n"
+                "{}").format(len(playlist.skipped),
+                             self._skipped_text(playlist.skipped)))
+        return playlist, info
+
+    @staticmethod
+    def _skipped_text(skipped, limit: int = 8) -> str:
+        lines = ["・{} — {}".format(name, reason) for name, reason in skipped[:limit]]
+        if len(skipped) > limit:
+            lines.append("ほか {} 件".format(len(skipped) - limit))
+        return "\n".join(lines)
 
     # ------------------------------------------------------------------
     def _source_label(self) -> str:
@@ -2757,7 +2871,9 @@ class SplitApp(_RootWindow):
             if event is None:
                 return
             kind, payload = event
-            if kind == "keyframes":
+            if kind == "keyframe_progress":
+                self._keyframe_progress = payload
+            elif kind == "keyframes":
                 self.keyframes = list(payload)
                 self.timeline.set_keyframes(self.keyframes)
             elif kind == "thumbnails":
@@ -2769,6 +2885,10 @@ class SplitApp(_RootWindow):
 
     def _update_analysis_label(self, done: bool = False) -> None:
         parts = []
+        progress = getattr(self, "_keyframe_progress", None)
+        if progress is not None:
+            # 連結タイムラインはファイルごとに解析するので、どこまで進んだかを出す
+            parts.append("ファイルを解析中… {}/{}".format(progress[0] + 1, progress[1]))
         if self.keyframes:
             parts.append("KF {}".format(len(self.keyframes)))
         count = getattr(self, "_thumbnail_count", 0)
@@ -2777,7 +2897,7 @@ class SplitApp(_RootWindow):
         if self._wave_ready:
             parts.append("波形")
         if not parts:
-            self.analysis_var.set("解析中…")
+            self.analysis_var.set("ファイルを解析中…")
         else:
             self.analysis_var.set(" ".join(parts) + ("" if done else " …"))
 

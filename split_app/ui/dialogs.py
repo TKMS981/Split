@@ -1,6 +1,7 @@
 """独立したウィンドウで出すダイアログ。
 
 * PlaylistDialog …… フォルダ読み込み時にファイルの並びを確認・調整する
+* ProgressDialog …… 時間のかかる処理を裏で走らせ、進み具合を見せる
 * ExportResultDialog …… 書き出し結果のサマリと後片付け (フォルダを開く / ログ保存)
 * CrashDialog …… 予期しないエラーの案内 (続行 / 終了 / クラッシュレポートを開く)
 
@@ -13,14 +14,15 @@ from __future__ import annotations
 import os
 import subprocess
 import sys
+import threading
 import time
 from tkinter import filedialog, messagebox, ttk
-from typing import Callable, List, Optional, Sequence
+from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
 
 import customtkinter as ctk
 
 from ..config import APP_NAME, COLORS
-from ..playlist import SORT_MODES, SORT_NAME, sort_paths
+from ..playlist import SORT_MODES, SORT_NAME, sort_paths, stat_files
 from .theme import (PAD_ITEM, PAD_SECTION, apply_window_icon, font,
                     setup_ttk_styles)
 
@@ -79,9 +81,14 @@ class PlaylistDialog(_ModalDialog):
     """
 
     def __init__(self, parent, paths: Sequence[str], folder: str = "",
-                 sort_mode: str = SORT_NAME) -> None:
+                 sort_mode: str = SORT_NAME,
+                 stats: Optional[Dict[str, Tuple[int, float]]] = None) -> None:
         super().__init__(parent, "フォルダの動画を並べる", size=(820, 560))
         self._paths: List[str] = list(paths)
+        # 走査時に集めたサイズ・更新日時 (無ければここで 1 回だけ調べる)。
+        # 並べ替えや行の移動のたびに stat し直すと、外付け HDD や
+        # ネットワークドライブで操作が引っかかる。
+        self._stats = dict(stats) if stats else stat_files(self._paths)
         self.sort_var = ctk.StringVar(value=sort_mode)
         self.summary_var = ctk.StringVar(value="")
 
@@ -164,18 +171,14 @@ class PlaylistDialog(_ModalDialog):
 
     # ------------------------------------------------------------------
     def _apply_sort(self) -> None:
-        self._paths = sort_paths(self._paths, self.sort_var.get())
+        self._paths = sort_paths(self._paths, self.sort_var.get(), self._stats)
         self._refresh()
 
     def _refresh(self, select: Optional[int] = None) -> None:
         self.tree.delete(*self.tree.get_children())
         total = 0
         for index, path in enumerate(self._paths):
-            try:
-                stat = os.stat(path)
-                size, mtime = stat.st_size, stat.st_mtime
-            except OSError:
-                size, mtime = 0, 0
+            size, mtime = self._stats.get(path, (0, 0.0))
             total += size
             self.tree.insert("", "end", iid=str(index), values=(
                 index + 1, os.path.basename(path),
@@ -214,6 +217,136 @@ class PlaylistDialog(_ModalDialog):
             return
         self.result = (list(self._paths), self.sort_var.get())
         self.destroy()
+
+
+class ProgressDialog(_ModalDialog):
+    """重い処理をワーカースレッドで実行し、終わるまで進捗を表示する。
+
+    work(report, cancel_event) を別スレッドで呼ぶ。report(見出し, 詳細,
+    割合) はどのスレッドから呼んでもよく、割合を None にすると終わりの
+    見えない処理として往復表示になる。表示中も Tk のイベントループは
+    回り続けるので、メインウィンドウが「応答なし」にならない。
+
+    run() は work の戻り値を返す。キャンセルされたら cancelled が True に
+    なって None を返し、work が例外を出したらそれを UI スレッドで送出する。
+    キャンセル後のワーカーは待たずに見捨てる (結果は捨てられ、外部
+    プロセスは各自のタイムアウトで終わる)。
+    """
+
+    POLL_MS = 100
+
+    def __init__(self, parent, title: str, heading: str,
+                 stall_after: float = 30.0) -> None:
+        super().__init__(parent, title, size=(520, 200))
+        self.resizable(False, False)
+        self.cancelled = False
+        self._stall_after = stall_after
+        self._cancel_event = threading.Event()
+        self._lock = threading.Lock()
+        self._state = (heading, "", None)      # (見出し, 詳細, 割合)
+        self._touched = time.monotonic()
+        self._began = time.monotonic()
+        self._outcome: Optional[tuple] = None   # ("ok", 値) / ("error", 例外)
+        self._mode = ""
+
+        self.grid_columnconfigure(0, weight=1)
+        self.heading_var = ctk.StringVar(value=heading)
+        self.detail_var = ctk.StringVar(value="")
+        self.elapsed_var = ctk.StringVar(value="")
+
+        ctk.CTkLabel(self, textvariable=self.heading_var, font=font(15, "bold"),
+                     anchor="w").grid(row=0, column=0, sticky="ew",
+                                      padx=PAD_SECTION, pady=(20, 4))
+        ctk.CTkLabel(self, textvariable=self.detail_var, font=font(11),
+                     text_color=COLORS["text_dim"], anchor="w", justify="left",
+                     wraplength=460).grid(row=1, column=0, sticky="ew",
+                                          padx=PAD_SECTION)
+        self.bar = ctk.CTkProgressBar(self, height=10)
+        self.bar.grid(row=2, column=0, sticky="ew", padx=PAD_SECTION, pady=(14, 6))
+        self.bar.set(0)
+
+        foot = ctk.CTkFrame(self, fg_color="transparent")
+        foot.grid(row=3, column=0, sticky="ew", padx=PAD_SECTION, pady=(6, 16))
+        foot.grid_columnconfigure(0, weight=1)
+        self.elapsed_label = ctk.CTkLabel(
+            foot, textvariable=self.elapsed_var, font=font(11),
+            text_color=COLORS["text_dim"], anchor="w", justify="left",
+            wraplength=340)
+        self.elapsed_label.grid(row=0, column=0, sticky="w")
+        ctk.CTkButton(foot, text="キャンセル", width=110, height=34, font=font(12),
+                      fg_color=COLORS["panel"], hover_color=COLORS["hover"],
+                      text_color=COLORS["text"], command=self._on_cancel).grid(
+            row=0, column=1)
+
+    # ------------------------------------------------------------------
+    def report(self, heading: str, detail: str = "",
+               fraction: Optional[float] = None) -> None:
+        """ワーカーから進捗を渡す (スレッドセーフ)。"""
+        with self._lock:
+            self._state = (heading, detail, fraction)
+            self._touched = time.monotonic()
+
+    def run(self, work: Callable[..., Any]) -> Any:
+        def target() -> None:
+            try:
+                outcome = ("ok", work(self.report, self._cancel_event))
+            except BaseException as exc:      # UI スレッドで扱い直す
+                outcome = ("error", exc)
+            with self._lock:
+                self._outcome = outcome
+
+        threading.Thread(target=target, name="split-progress", daemon=True).start()
+        self.after(self.POLL_MS, self._poll)
+        self.show()
+        if self.cancelled:
+            return None
+        if self._outcome is None:
+            return None
+        kind, value = self._outcome
+        if kind == "error":
+            raise value
+        return value
+
+    def _poll(self) -> None:
+        if self.cancelled or not self.winfo_exists():
+            return
+        with self._lock:
+            heading, detail, fraction = self._state
+            touched, outcome = self._touched, self._outcome
+        if outcome is not None:
+            self.destroy()
+            return
+
+        self.heading_var.set(heading)
+        self.detail_var.set(detail)
+        mode = "indeterminate" if fraction is None else "determinate"
+        if mode != self._mode:
+            self.bar.stop()
+            self.bar.configure(mode=mode)
+            if mode == "indeterminate":
+                self.bar.start()
+            self._mode = mode
+        if fraction is not None:
+            self.bar.set(max(0.0, min(1.0, fraction)))
+
+        now = time.monotonic()
+        text = "経過 {:.0f} 秒".format(now - self._began)
+        stalled = now - touched >= self._stall_after
+        if stalled:
+            text += " — 応答に時間がかかっています。キャンセルできます。"
+        self.elapsed_var.set(text)
+        self.elapsed_label.configure(
+            text_color=COLORS["danger"] if stalled else COLORS["text_dim"])
+        self.after(self.POLL_MS, self._poll)
+
+    def _on_cancel(self) -> None:
+        self.cancelled = True
+        self._cancel_event.set()
+        try:
+            self.bar.stop()
+        except Exception:
+            pass
+        super()._on_cancel()
 
 
 class ExportResultDialog(_ModalDialog):

@@ -19,14 +19,18 @@
 from __future__ import annotations
 
 import hashlib
+import logging
 import os
 import tempfile
+import time
 from dataclasses import dataclass, field
-from typing import List, Optional, Sequence, Tuple
+from typing import Dict, List, Optional, Sequence, Tuple
 
 from . import ffmpeg_tools
-from .config import SUPPORTED_EXTENSIONS
+from .config import PROBE_TIMEOUT, SUPPORTED_EXTENSIONS
 from .ffmpeg_tools import VideoInfo
+
+_log = logging.getLogger("split.playlist")
 
 # 並び順
 SORT_NAME = "名前順"
@@ -37,6 +41,15 @@ SORT_MODES = (SORT_NAME, SORT_TIME)
 MAX_PARTS = 400
 
 Segment = Tuple[str, float, float]     # (入力パス, 開始秒, 終了秒)
+
+
+class Cancelled(Exception):
+    """利用者が読み込みを取りやめた。"""
+
+
+def _check(cancel_event) -> None:
+    if cancel_event is not None and cancel_event.is_set():
+        raise Cancelled()
 
 
 @dataclass
@@ -69,6 +82,8 @@ class Playlist:
     video_codec: str = ""
     audio_rate: int = 0
     audio_channels: int = 0
+    # 読み込めずに飛ばしたファイル (ファイル名, 理由)
+    skipped: List[Tuple[str, str]] = field(default_factory=list)
     _concat_path: Optional[str] = None
 
     # ------------------------------------------------------------------
@@ -236,43 +251,90 @@ def _mtime_of(path: str) -> float:
         return 0.0
 
 
-def sort_paths(paths: Sequence[str], mode: str = SORT_NAME) -> List[str]:
-    """並び順を適用したパス一覧を返す。"""
+FileStat = Tuple[int, float]           # (サイズ, 更新日時)
+
+
+def stat_files(paths: Sequence[str], on_progress=None,
+               cancel_event=None) -> Dict[str, FileStat]:
+    """名前・サイズ・更新日時だけの軽い一覧を作る (動画の中身は読まない)。
+
+    並べ替えと確認ダイアログの表示はこれで足りる。尺や解像度など
+    ffprobe が要る重い情報は、並びが決まってから build() で 1 本ずつ取る。
+    on_progress(済み, 全体) で途中経過を知らせる。
+    """
+    stats: Dict[str, FileStat] = {}
+    total = len(paths)
+    for index, path in enumerate(paths):
+        _check(cancel_event)
+        try:
+            info = os.stat(path)
+            stats[path] = (info.st_size, info.st_mtime)
+        except OSError:
+            stats[path] = (0, 0.0)
+        if on_progress is not None and (index % 20 == 0 or index == total - 1):
+            on_progress(index + 1, total)
+    return stats
+
+
+def sort_paths(paths: Sequence[str], mode: str = SORT_NAME,
+               stats: Optional[Dict[str, FileStat]] = None) -> List[str]:
+    """並び順を適用したパス一覧を返す (stats があれば日時はそこから取る)。"""
     items = list(paths)
     if mode == SORT_TIME:
+        def mtime(path: str) -> float:
+            if stats is not None and path in stats:
+                return stats[path][1]
+            return _mtime_of(path)
+
         # 更新日時が同じファイルは名前順で安定させる
-        return sorted(items, key=lambda p: (_mtime_of(p), _natural_key(p)))
+        return sorted(items, key=lambda p: (mtime(p), _natural_key(p)))
     return sorted(items, key=_natural_key)
 
 
-def scan_folder(folder: str, recursive: bool = False) -> List[str]:
-    """フォルダ内の対応動画を集める (並べ替えは呼び出し側で行う)。"""
+def scan_folder(folder: str, recursive: bool = False, on_progress=None,
+                cancel_event=None) -> List[str]:
+    """フォルダ内の対応動画を集める (並べ替えは呼び出し側で行う)。
+
+    on_progress(見つけた件数) で途中経過を知らせる。cancel_event が
+    セットされると Cancelled を送出する。
+    """
     found: List[str] = []
     if not os.path.isdir(folder):
         return found
     if recursive:
         for root, _dirs, files in os.walk(folder):
+            _check(cancel_event)
             for name in files:
                 if name.lower().endswith(SUPPORTED_EXTENSIONS):
                     found.append(os.path.join(root, name))
+            if on_progress is not None:
+                on_progress(len(found))
     else:
         try:
             entries = os.listdir(folder)
         except OSError:
             return found
         for name in entries:
+            _check(cancel_event)
             path = os.path.join(folder, name)
             if os.path.isfile(path) and name.lower().endswith(SUPPORTED_EXTENSIONS):
                 found.append(path)
+                if on_progress is not None:
+                    on_progress(len(found))
     return found
 
 
-def build(paths: Sequence[str], on_progress=None) -> Playlist:
+def build(paths: Sequence[str], on_progress=None, cancel_event=None,
+          probe_timeout: float = PROBE_TIMEOUT) -> Playlist:
     """パス一覧から Playlist を作る (順序は渡された並びをそのまま使う)。
 
     尺はファイルごとに調べる必要があるため、件数が多いと時間がかかる。
+    UI スレッドを止めないよう、呼び出し側はワーカースレッドで実行すること。
     on_progress(処理済み, 全体, ファイル名) で進み具合を通知する。
-    読み込めなかったファイルは黙って飛ばす。
+
+    1 ファイルの解析は probe_timeout 秒で打ち切る。読み込めなかった
+    ファイルは飛ばし、理由を Playlist.skipped に残す。cancel_event が
+    セットされるとファイルの切れ目で Cancelled を送出する。
     """
     playlist = Playlist()
     total = len(paths)
@@ -283,10 +345,28 @@ def build(paths: Sequence[str], on_progress=None) -> Playlist:
     audio_channels = 0
 
     for index, path in enumerate(paths):
+        _check(cancel_event)
+        name = os.path.basename(path)
         if on_progress is not None:
-            on_progress(index, total, os.path.basename(path))
-        info = ffmpeg_tools.probe(path)
-        if info is None or info.duration <= 0:
+            on_progress(index, total, name)
+        began = time.monotonic()
+        try:
+            info = ffmpeg_tools.probe(path, timeout=probe_timeout)
+        except Exception as exc:     # 想定外の失敗でも残りのファイルは読む
+            _log.exception("解析に失敗しました: %s", path)
+            playlist.skipped.append((name, "解析エラー: {}".format(exc)))
+            continue
+        _check(cancel_event)
+        if info is None:
+            if time.monotonic() - began >= probe_timeout - 1.0:
+                reason = "{:.0f} 秒以内に解析できませんでした".format(probe_timeout)
+            else:
+                reason = "動画として読み込めませんでした (破損の可能性)"
+            _log.warning("%s: %s", reason, path)
+            playlist.skipped.append((name, reason))
+            continue
+        if info.duration <= 0:
+            playlist.skipped.append((name, "尺を取得できませんでした (破損の可能性)"))
             continue
         playlist.parts.append(Part(
             path=path, duration=info.duration, start=cursor,

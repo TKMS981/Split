@@ -6,6 +6,7 @@
 
 from __future__ import annotations
 
+import logging
 import queue
 import re
 import subprocess
@@ -17,7 +18,10 @@ import numpy as np
 from PIL import Image
 
 from . import ffmpeg_tools
-from .config import THUMBNAIL_COUNT, THUMBNAIL_HEIGHT, THUMBNAIL_WORKERS
+from .config import (STREAM_HANG_TIMEOUT, THUMBNAIL_COUNT, THUMBNAIL_HEIGHT,
+                     THUMBNAIL_WORKERS)
+
+_log = logging.getLogger("split.analysis")
 
 
 def _hwaccel_args() -> List[str]:
@@ -35,21 +39,28 @@ def _hwaccel_args() -> List[str]:
 _PTS_TIME_RE = re.compile(r"pts_time:([0-9]+(?:\.[0-9]+)?)")
 
 
-def list_keyframes(path: str, timeout: float = 90.0) -> List[float]:
+def list_keyframes(path: str, hang_timeout: float = STREAM_HANG_TIMEOUT,
+                   cancel_event: Optional[threading.Event] = None) -> List[float]:
     """キーフレーム (I フレーム) の時刻一覧を秒で返す。
 
     ffprobe があればパケットのフラグから取る (デコード不要・最速)。
     無ければ ffmpeg の -skip_frame nokey で I フレームだけデコードして
     showinfo から拾う。どちらも 5 分の動画で 0.1 秒程度で終わる。
     配布用の .app には ffprobe が入らないため、この二段構えが要る。
+
+    10GB を超えるファイルではパケット一覧が数十万行になるため、出力は
+    1 行ずつ読んでキーフレームの時刻だけを残す (メモリは一定)。全体の
+    時間制限は設けず、出力が hang_timeout 秒途絶えて CPU も使っていない
+    ときだけ止める。cancel_event で途中で止められる (結果は空になる)。
     """
-    times = _keyframes_via_ffprobe(path, timeout)
-    if times:
+    times = _keyframes_via_ffprobe(path, hang_timeout, cancel_event)
+    if times or (cancel_event is not None and cancel_event.is_set()):
         return times
-    return _keyframes_via_ffmpeg(path, timeout)
+    return _keyframes_via_ffmpeg(path, hang_timeout, cancel_event)
 
 
-def _keyframes_via_ffprobe(path: str, timeout: float) -> List[float]:
+def _keyframes_via_ffprobe(path: str, hang_timeout: float,
+                           cancel_event: Optional[threading.Event]) -> List[float]:
     ffprobe = ffmpeg_tools.find_ffprobe()
     if not ffprobe:
         return []
@@ -60,27 +71,29 @@ def _keyframes_via_ffprobe(path: str, timeout: float) -> List[float]:
         "-show_entries", "packet=pts_time,flags",
         "-of", "csv=p=0",
     ] + ffmpeg_tools.input_args(path) + ["-i", path]
-    try:
-        completed = ffmpeg_tools.run_background(
-            cmd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=timeout)
-    except (OSError, subprocess.SubprocessError):
-        return []
 
     times: List[float] = []
-    for line in completed.stdout.decode("utf-8", "replace").splitlines():
-        parts = line.strip().split(",")
-        if len(parts) < 2 or "K" not in parts[1]:
-            continue
-        try:
-            times.append(float(parts[0]))
-        except ValueError:
-            continue  # pts_time が N/A のパケットは無視する
 
+    def on_line(line: str) -> None:
+        pts, _sep, flags = line.strip().partition(",")
+        if "K" not in flags or pts in ("", "N/A"):
+            return            # pts_time が N/A のパケットは無視する
+        times.append(float(pts))
+
+    result = ffmpeg_tools.read_lines(cmd, on_line, name="ffprobe (キーフレーム)",
+                                     hang_timeout=hang_timeout,
+                                     cancel_event=cancel_event)
+    if result.cancelled:
+        return []
+    if not result.ok:
+        _log.warning("キーフレーム一覧を最後まで取れませんでした (%s): %s",
+                     "無応答" if result.hung else result.error, path)
     times.sort()  # パケットはデコード順に出てくるので並べ直す
     return times
 
 
-def _keyframes_via_ffmpeg(path: str, timeout: float) -> List[float]:
+def _keyframes_via_ffmpeg(path: str, hang_timeout: float,
+                          cancel_event: Optional[threading.Event]) -> List[float]:
     """ffmpeg だけでキーフレーム位置を得る (ffprobe が無い環境用)。
 
     -skip_frame nokey により I フレーム以外はデコードされないため、
@@ -90,25 +103,26 @@ def _keyframes_via_ffmpeg(path: str, timeout: float) -> List[float]:
     if not ffmpeg:
         return []
     cmd = [
-        ffmpeg, "-hide_banner", "-loglevel", "info", "-nostdin",
+        ffmpeg, "-hide_banner", "-loglevel", "info", "-nostdin", "-nostats",
     ] + _hwaccel_args() + ["-skip_frame", "nokey"] \
         + ffmpeg_tools.input_args(path) + [
         "-i", path,
-        "-vf", "showinfo", "-an", "-sn", "-f", "null", "-",
+        "-vf", "showinfo", "-an", "-sn", "-dn", "-f", "null", "-",
     ]
-    try:
-        completed = ffmpeg_tools.run_background(
-            cmd, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, timeout=timeout)
-    except (OSError, subprocess.SubprocessError):
-        return []
 
-    text = completed.stderr.decode("utf-8", "replace")
-    times = []
-    for match in _PTS_TIME_RE.finditer(text):
-        try:
+    times: List[float] = []
+
+    def on_line(line: str) -> None:
+        match = _PTS_TIME_RE.search(line)
+        if match:
             times.append(float(match.group(1)))
-        except ValueError:
-            continue
+
+    result = ffmpeg_tools.read_lines(cmd, on_line, source="stderr",
+                                     name="ffmpeg (キーフレーム)",
+                                     hang_timeout=hang_timeout,
+                                     cancel_event=cancel_event)
+    if result.cancelled:
+        return []
     times.sort()
     return times
 
@@ -182,8 +196,10 @@ class MediaAnalyzer:
     """読み込んだ動画に対してキーフレームとサムネイルを非同期に集める。
 
     UI 側は poll_event() を定期的に呼ぶだけでよい。
-    イベントは ("keyframes", [秒, ...]) / ("thumbnails", [Image または None, ...]) /
-    ("done", None) の形で届く。サムネイルは常に分割数ぶんの長さで、
+    イベントは ("keyframes", [秒, ...]) / ("keyframe_progress", (済み, 全体)) /
+    ("thumbnails", [Image または None, ...]) / ("done", None) の形で届く。
+    連結タイムラインでは parts に (元ファイル, 連結上の開始秒) を渡すと、
+    キーフレームを元ファイルごとに 1 本ずつ調べ、届いたぶんから順に流す。サムネイルは常に分割数ぶんの長さで、
     まだ届いていない (または取り出せなかった) 枠は None になる。
     """
 
@@ -197,7 +213,8 @@ class MediaAnalyzer:
 
     # ------------------------------------------------------------------
     def start(self, path: str, duration: float, size: Tuple[int, int],
-              count: int = THUMBNAIL_COUNT, height: int = THUMBNAIL_HEIGHT) -> None:
+              count: int = THUMBNAIL_COUNT, height: int = THUMBNAIL_HEIGHT,
+              parts: Optional[Sequence[Tuple[str, float]]] = None) -> None:
         """解析を開始する (実行中の解析は破棄される)。"""
         self.cancel()
         self._token += 1
@@ -206,7 +223,8 @@ class MediaAnalyzer:
         cancel = self._cancel
 
         self._threads = [
-            threading.Thread(target=self._run_keyframes, args=(path, token, cancel),
+            threading.Thread(target=self._run_keyframes,
+                             args=(list(parts or [(path, 0.0)]), token, cancel),
                              name="split-keyframes", daemon=True),
             threading.Thread(
                 target=self._run_thumbnails,
@@ -241,13 +259,38 @@ class MediaAnalyzer:
         self._events.put((token, event))
 
     # ------------------------------------------------------------------
-    def _run_keyframes(self, path: str, token: int, cancel: threading.Event) -> None:
-        try:
-            keyframes = list_keyframes(path)
-        except Exception:
-            keyframes = []
-        if not cancel.is_set():
-            self._emit(token, ("keyframes", keyframes))
+    def _run_keyframes(self, parts: List[Tuple[str, float]], token: int,
+                       cancel: threading.Event) -> None:
+        """キーフレームを元ファイルごとに集める。
+
+        連結リスト 1 本をまとめて調べると、50GB 全体を読み終えるまで
+        何も返らず、1 か所の不調で全部が無駄になる。ファイル単位なら
+        途中経過を出せ、壊れたファイルがあってもそこだけ飛ばせる。
+        """
+        keyframes: List[float] = []
+        total = len(parts)
+        for index, (path, offset) in enumerate(parts):
+            if cancel.is_set():
+                return
+            if total > 1:
+                self._emit(token, ("keyframe_progress", (index, total)))
+            try:
+                found = list_keyframes(path, cancel_event=cancel)
+            except Exception:
+                _log.exception("キーフレームの解析に失敗しました: %s", path)
+                found = []
+            if cancel.is_set():
+                return
+            # concat demuxer は各ファイルの開始時刻を 0 に揃えて並べる。
+            # MPEG-TS などは先頭が 0 秒でないので、先頭のキーフレーム
+            # (= 最初の映像フレーム) を基準にして連結上の位置へ直す
+            base = found[0] if found and total > 1 else 0.0
+            keyframes.extend(offset + seconds - base for seconds in found)
+            if total > 1 and index < total - 1:
+                self._emit(token, ("keyframes", sorted(keyframes)))
+        if total > 1:
+            self._emit(token, ("keyframe_progress", None))
+        self._emit(token, ("keyframes", sorted(keyframes)))
 
     def _run_thumbnails(self, path: str, duration: float, size: Tuple[int, int],
                         count: int, height: int, token: int,
