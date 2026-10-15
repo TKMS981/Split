@@ -29,7 +29,8 @@ from .audio import AudioTrack
 from .config import (CATCHUP_COOLDOWN, CATCHUP_LEAD_DEFAULT,
                      CATCHUP_THRESHOLD)
 from .ffmpeg_tools import VideoInfo
-from .video_source import BaseVideoSource, ProxyFileSource, open_video
+from .video_source import (BaseVideoSource, ProxyFileSource, open_video,
+                           with_gpu_playback)
 
 _log = logging.getLogger("split.player")
 
@@ -123,6 +124,9 @@ def _to_image(frame, size: Tuple[int, int], color_order: str = "rgb") -> Image.I
     減るぶん速く、4K ほど差が大きい。
     """
     width, height = size
+    if frame.shape[1] == width and frame.shape[0] == height and color_order == "rgb":
+        # GPU ストリームは表示の大きさで届くので、縮小も変換も要らない
+        return Image.fromarray(frame)
     if _cv2 is not None:
         # INTER_AREA は縮小の画質が良いが、縮小率が大きいと極端に重い
         # (4K -> プレビューで約 8ms)。2 倍を超える縮小では INTER_LINEAR に
@@ -158,6 +162,11 @@ class PlaybackEngine:
     # 連続してスキップし続けると画面が止まって見えるため、この間隔では
     # 必ず 1 枚描画する。
     FORCE_DRAW_INTERVAL = 0.10  # 100ms
+
+    # 一時停止中のデコードスレッドは _wake で起こされるまで眠る。これは
+    # 起こし忘れがあっても固まらないための保険の間隔 (以前は 8ms ごとに
+    # 起きて状態を見ていた = 一時停止中も毎秒 125 回)。
+    IDLE_WAIT = 0.5
 
     def __init__(self) -> None:
         self._source: Optional[BaseVideoSource] = None
@@ -198,6 +207,17 @@ class PlaybackEngine:
         self._catchup_lead = CATCHUP_LEAD_DEFAULT
         self._catchup_started = 0.0
 
+        # デコードスレッドを起こす合図 (シーク・再生・停止・差し替え)。
+        # 待つときは sleep の小刻みな繰り返しではなく、これを待つ
+        self._wake = threading.Event()
+        # 表示するか (ウィンドウが最小化されている間は False)。False の間は
+        # 縮小・色変換・差分検出・UI への受け渡しを省き、時刻だけ進める
+        self._render = True
+        # UI スレッドの操作 (シークなど) を知らせる先。UI はこれを合図に
+        # 描画ループの間隔を詰める (一時停止中はゆっくり回している)
+        self.on_activity = None
+        self.loop_iterations = 0      # デコードスレッドの周回数 (省電力の検証用)
+
     # ------------------------------------------------------------------
     # 読み込み / 破棄
     # ------------------------------------------------------------------
@@ -213,6 +233,7 @@ class PlaybackEngine:
         self._path = path
         source, info = open_video(path, display_width=self._display_size[0],
                                   info=info)
+        source = with_gpu_playback(source, info, self._display_size)
         self._source = source
         self.info = info
         self._position = 0.0
@@ -234,8 +255,11 @@ class PlaybackEngine:
         self._catchup_lead = CATCHUP_LEAD_DEFAULT
         self._catchup_started = 0.0
         self._stop = threading.Event()
+        self._wake.clear()
+        self._last_array = None
         self._thread = threading.Thread(target=self._run, name="split-decoder", daemon=True)
         self._thread.start()
+        self._notify_activity()
         return info
 
     def close(self) -> None:
@@ -249,6 +273,7 @@ class PlaybackEngine:
         self._playing = False
         self.audio.close()
         self._stop.set()
+        self._wake.set()
         thread, self._thread = self._thread, None
         source, self._source = self._source, None
         with self._state_lock:
@@ -333,6 +358,8 @@ class PlaybackEngine:
             return
         self._display_size = (width, height)
         source = self._source
+        if source is not None:
+            source.set_display_box(width, height)
         if source is not None and source.update_proxy_size(width):
             # 解像度が変わったので、その位置から開き直させる。
             # seek() ではなく refresh_frame() を使うのは、音声ストリームまで
@@ -349,7 +376,9 @@ class PlaybackEngine:
         if not self.is_loaded or self.info is None:
             return False
         try:
-            source = ProxyFileSource(path, self.info, size)
+            # プロキシは自前で作った H.264 なので、再生は GPU ストリームにも任せられる
+            source = with_gpu_playback(ProxyFileSource(path, self.info, size), self.info,
+                                       self._display_size, codec="h264")
         except Exception:
             _log.exception("プロキシを開けませんでした: %s", path)
             return False
@@ -364,6 +393,7 @@ class PlaybackEngine:
         try:
             source, _info = open_video(self._path, display_width=self._display_size[0],
                                        info=self.info)
+            source = with_gpu_playback(source, self.info, self._display_size)
         except Exception:
             _log.exception("元ファイルを開き直せませんでした: %s", self._path)
             return False
@@ -374,12 +404,43 @@ class PlaybackEngine:
     def _queue_source(self, source: BaseVideoSource) -> None:
         with self._state_lock:
             old, self._pending_source = self._pending_source, source
+        self._wake.set()
         if old is not None:
             old.close()
 
     @property
     def using_proxy_file(self) -> bool:
-        return isinstance(self._source, ProxyFileSource)
+        source = self._source
+        return source is not None and isinstance(source.inner, ProxyFileSource)
+
+    # ------------------------------------------------------------------
+    # 省電力
+    # ------------------------------------------------------------------
+    def set_render_enabled(self, enabled: bool) -> None:
+        """表示の要否 (ウィンドウの最小化など)。
+
+        表示しない間も再生と音声は続け、時刻は進める。戻ったときは
+        いまの位置を描き直す。
+        """
+        enabled = bool(enabled)
+        if enabled == self._render:
+            return
+        self._render = enabled
+        self._last_array = None      # 差分の基準を捨てて、次は全面を渡す
+        if enabled:
+            self.refresh_frame()
+
+    @property
+    def render_enabled(self) -> bool:
+        return self._render
+
+    def _notify_activity(self) -> None:
+        callback = self.on_activity
+        if callback is not None:
+            try:
+                callback()
+            except Exception:
+                _log.debug("on_activity の呼び出しに失敗しました", exc_info=True)
 
     # ------------------------------------------------------------------
     # 操作
@@ -392,10 +453,14 @@ class PlaybackEngine:
         self._set_anchor(self._position)
         self._playing = True
         self.audio.play()
+        self._wake.set()
+        self._notify_activity()
 
     def pause(self) -> None:
         self._playing = False
         self.audio.pause()
+        self._wake.set()
+        self._notify_activity()
 
     def toggle(self) -> None:
         if self._playing:
@@ -412,6 +477,8 @@ class PlaybackEngine:
         self._position = seconds
         self._set_anchor(seconds)
         self.audio.seek(seconds)
+        self._wake.set()
+        self._notify_activity()
 
     def refresh_frame(self) -> None:
         """いまの位置のフレームを描き直す (音声には触らない)。
@@ -424,6 +491,8 @@ class PlaybackEngine:
             return
         with self._state_lock:
             self._seek_target = self._position
+        self._wake.set()
+        self._notify_activity()
 
     def step(self, frames: int = 1) -> None:
         """コマ送り (再生中なら一時停止してから動かす)。"""
@@ -480,6 +549,7 @@ class PlaybackEngine:
     # ------------------------------------------------------------------
     def _run(self) -> None:
         while not self._stop.is_set():
+            self.loop_iterations += 1
             self._swap_pending_source()
             source = self._source
             if source is None:
@@ -488,6 +558,7 @@ class PlaybackEngine:
             target = self._take_seek()
             if target is not None:
                 try:
+                    source.set_streaming(False)
                     source.seek(target)
                     frame = source.read()
                 except Exception:
@@ -501,10 +572,17 @@ class PlaybackEngine:
 
             if not self._playing:
                 frame = image = None      # 一時停止中は最後のフレームを抱えない
-                time.sleep(0.008)
+                try:
+                    source.set_streaming(False)   # 再生用の ffmpeg を残さない
+                except Exception:
+                    pass
+                # 起こされるまで眠る (シーク・再生・停止で _wake が立つ)
+                self._wake.wait(self.IDLE_WAIT)
+                self._wake.clear()
                 continue
 
             try:
+                source.set_streaming(True)
                 frame = source.read()
             except Exception:
                 frame = None
@@ -523,6 +601,15 @@ class PlaybackEngine:
             # (0) 大きく取り残された場合は、溜まったフレームを捨てて
             #     音声の現在位置へ跳び直す (デコードが追いつかない動画対策)。
             if behind > CATCHUP_THRESHOLD and self._try_catchup(behind):
+                continue
+
+            if not self._render:
+                # 表示しない間 (最小化中): 縮小・変換・受け渡しを省き、
+                # 提示時刻まで待って位置だけ進める
+                if -behind > 0.001:
+                    self._sleep_until(time.perf_counter() - behind)
+                self._position = position
+                frame = None
                 continue
 
             # (1) 重い処理をする前に、捨てるかどうかを判断する
@@ -636,9 +723,11 @@ class PlaybackEngine:
     def _sleep_until(self, deadline: float) -> None:
         """perf_counter 基準で指定時刻まで待つ。
 
-        time.sleep() は要求より長く眠ることがあるため、細かく刻みながら
-        残り時間を測り直す。最後の 1ms は取りこぼさないよう空回しで詰める。
-        シークや停止の操作に即応できるよう、待っている間も要求を確認する。
+        _wake を待つので、シーク・停止・差し替えがあればその場で起きる。
+        以前は 4ms 刻みの sleep で状態を見に起きていた (再生中に毎秒
+        約 250 回)。Event.wait は 1 回の待ちで済み、遅れは 1ms 未満。
+        起こされたが急ぐ理由が無いとき (合図の取りこぼし対策の空振り) は
+        残りをもう一度待つ。
         """
         while True:
             remaining = deadline - time.perf_counter()
@@ -647,9 +736,15 @@ class PlaybackEngine:
             if self._stop.is_set() or not self._playing:
                 return
             with self._state_lock:
-                if self._seek_target is not None:
+                if self._seek_target is not None or self._pending_source is not None:
                     return
-            time.sleep(min(remaining - 0.0005, 0.004))
+            # macOS はタイマーをまとめるため、長く待つほど遅れて起きる
+            # (実測: 30ms の待ちで約 4ms)。期限の少し手前で一度起き、
+            # 残りを短い待ちで詰める (短い待ちの遅れは 0.5ms 程度)
+            slack = 0.0015 + remaining * 0.15
+            wait = remaining - slack if remaining > slack + 0.002 else remaining - 0.0003
+            if self._wake.wait(wait):
+                self._wake.clear()
 
     def _recently_emitted(self) -> bool:
         """直近に描画していれば True (連続スキップで画面が固まるのを防ぐ)。"""

@@ -27,11 +27,12 @@ import tempfile
 import threading
 import time
 from dataclasses import dataclass, field, replace
-from typing import Callable, List, Optional, Sequence, Tuple
+from typing import Callable, Collection, List, Optional, Sequence, Tuple
 
 from . import ffmpeg_tools
 from .clips import Clip, render_name, unique_path
-from .config import MERGE_SUFFIX, PRESET_ORIGINAL
+from .config import (EXPORT_SCOPE_RANGE, EXPORT_SCOPE_SELECTED, MERGE_SUFFIX,
+                     PRESET_ORIGINAL)
 from .ffmpeg_tools import ExportSettings, FFmpegResult, VideoEncoder
 
 Segment = Tuple[str, float, float]
@@ -76,6 +77,93 @@ def _default_segments(source_path: str, clip: Clip) -> List[Segment]:
     return [(source_path, clip.start, clip.end)]
 
 
+# ---------------------------------------------------------------------------
+# 書き出す対象の絞り込み
+# ---------------------------------------------------------------------------
+def export_targets(clips: Sequence[Clip],
+                   only: Optional[Collection[int]] = None) -> List[Tuple[int, Clip]]:
+    """実際に書き出す (リスト上の番号, クリップ) の並び。
+
+    チェックを外した (enabled が False の) 項目は必ず除く。only を渡すと
+    そのインデックス (0 始まり) の項目だけに絞る。番号は 1 始まりの
+    「リスト上の位置」のままにするので、一部だけ書き出しても自動命名の
+    {index} が一覧の # 列と一致し、どれを外したかで名前が変わらない。
+    """
+    picked = None if only is None else {int(index) for index in only}
+    return [(index, clip) for index, clip in enumerate(clips, start=1)
+            if clip.enabled and (picked is None or index - 1 in picked)]
+
+
+@dataclass
+class ExportSelection:
+    """書き出し対象を選んだ結果。plan_exports / plan_merge へそのまま渡す。
+
+    clips は名前の番号を決める並び (リスト全体、または In/Out の 1 件)、
+    only はそのうち書き出すインデックス (None なら有効な項目すべて)。
+    error が空でなければ書き出せない理由。
+    """
+
+    clips: List[Clip] = field(default_factory=list)
+    only: Optional[List[int]] = None
+    error: str = ""
+
+    @property
+    def targets(self) -> List[Tuple[int, Clip]]:
+        return [] if self.error else export_targets(self.clips, self.only)
+
+    @property
+    def count(self) -> int:
+        return len(self.targets)
+
+
+def select_export(clips: Sequence[Clip], scope: str,
+                  selected: Optional[int] = None,
+                  in_out: Optional[Tuple[float, float]] = None,
+                  media_duration: float = 0.0) -> ExportSelection:
+    """書き出しの対象 (scope) に応じて書き出すクリップを選び、中身を確かめる。
+
+    * EXPORT_SCOPE_ENABLED  …… チェックした (有効な) クリップすべて
+    * EXPORT_SCOPE_SELECTED …… 一覧で選択中のクリップ 1 件だけ
+    * EXPORT_SCOPE_RANGE    …… リストに関係なく、いまの In/Out の範囲
+
+    チェックを外したクリップは、選択していても書き出さない
+    (「外した項目は書き出されない」を例外なく守る)。
+    検査するのは書き出す項目だけなので、外した項目に不備があっても止めない。
+    """
+    if scope == EXPORT_SCOPE_RANGE:
+        if in_out is None or in_out[0] is None or in_out[1] is None:
+            return ExportSelection(error="In/Out を指定してください。")
+        clip = Clip(min(in_out), max(in_out))
+        error = clip.validate(media_duration)
+        return ExportSelection(clips=[clip], error=error or "")
+
+    items = list(clips)
+    if scope == EXPORT_SCOPE_SELECTED:
+        if selected is None or not 0 <= selected < len(items):
+            return ExportSelection(clips=items, only=[],
+                                   error="書き出すクリップを一覧で選択してください。")
+        if not items[selected].enabled:
+            return ExportSelection(clips=items, only=[selected], error=(
+                "選択中のクリップ（{} 番）はチェックが外れています。"
+                "チェックを入れてから書き出してください。").format(selected + 1))
+        selection = ExportSelection(clips=items, only=[selected])
+    else:
+        if not items:
+            return ExportSelection(error=(
+                "リストが空です。In/Out を指定して「＋ 追加」を押してください。"))
+        selection = ExportSelection(clips=items)
+        if not selection.targets:
+            return ExportSelection(clips=items, error=(
+                "書き出すクリップがありません（すべてのチェックが外れています）。"))
+
+    for number, clip in selection.targets:
+        error = clip.validate(media_duration)
+        if error:
+            selection.error = "{} 番目のクリップ: {}".format(number, error)
+            break
+    return selection
+
+
 def plan_exports(
     source_path: str,
     clips: Sequence[Clip],
@@ -84,6 +172,7 @@ def plan_exports(
     overwrite: bool = False,
     name_template: str = "",
     resolver: Optional[Callable[[Clip], List[Segment]]] = None,
+    only: Optional[Collection[int]] = None,
 ) -> List[ExportItem]:
     """クリップ一覧から、出力先パスを確定した書き出し計画を作る。
 
@@ -91,6 +180,8 @@ def plan_exports(
     name_template を渡すと自動命名の書式を差し替えられる。
     resolver を渡すと、クリップを元ファイル単位の区間へ割り戻せる
     (フォルダ読み込みでファイルをまたぐ範囲を扱うため)。
+    チェックを外したクリップと、only (0 始まりのインデックス) に
+    入っていないクリップは計画に入れない (export_targets)。
     """
     settings = settings or ExportSettings()
     stem, source_ext = os.path.splitext(os.path.basename(source_path))
@@ -98,14 +189,13 @@ def plan_exports(
 
     items: List[ExportItem] = []
     used = set()
-    for index, clip in enumerate(clips, start=1):
+    for index, clip in export_targets(clips, only):
         filename = clip.output_filename(stem, index, ext, name_template)
         destination = os.path.join(output_dir, filename)
-        if not overwrite:
-            destination = unique_path(destination)
-        # 同じバッチ内での名前衝突も避ける
-        while destination in used:
-            destination = unique_path(destination)
+        # 同じバッチ内での名前衝突も避ける (同じ名前のクリップが並ぶことがある。
+        # 例: 名前付きのクリップをタイムラインで分けたとき)
+        if not overwrite or destination in used:
+            destination = unique_path(destination, used)
         used.add(destination)
         segments = resolver(clip) if resolver else _default_segments(source_path, clip)
         items.append(ExportItem(clip=clip, destination=destination,
@@ -120,17 +210,20 @@ def plan_merge(
     settings: Optional[ExportSettings] = None,
     overwrite: bool = False,
     name_template: str = "",
+    only: Optional[Collection[int]] = None,
 ) -> str:
     """結合書き出しの出力先パスを決める。
 
     テンプレートは「最初の In 点から最後の Out 点までの 1 本」として
     展開し、通常の書き出しと区別が付くよう接尾辞を付ける。
+    範囲は plan_exports と同じく、実際に書き出すクリップだけから決める。
     """
     settings = settings or ExportSettings()
     stem, source_ext = os.path.splitext(os.path.basename(source_path))
     ext = settings.output_extension(source_ext)
-    span = Clip(min(clip.start for clip in clips),
-                max(clip.end for clip in clips))
+    targets = [clip for _number, clip in export_targets(clips, only)] or list(clips)
+    span = Clip(min(clip.start for clip in targets),
+                max(clip.end for clip in targets))
     base = render_name(name_template, stem, 1, span) + MERGE_SUFFIX
     destination = os.path.join(output_dir, base + ext)
     return destination if overwrite else unique_path(destination)

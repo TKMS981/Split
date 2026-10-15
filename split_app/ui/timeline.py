@@ -8,6 +8,7 @@
 * 音声波形 (表示 ON のときだけ帯の下に 1 レーン増える)
 * キーフレーム位置 (無劣化カットが可能な位置)
 * シーンの切り替わり (自動検出したシーンマーカー。クリックで吸着)
+* カッター (カットモード中だけ、マウスの位置に切断プレビュー線を出す)
 
 Ctrl (macOS は ⌘) + ホイールで拡大・縮小、ホイール / 横スクロールで
 表示範囲を動かせる。座標変換はすべて表示範囲を通すので、各層は
@@ -59,7 +60,11 @@ _MIN_KEYFRAME_GAP = 3
 # 描画の層 (下から順)。層だけを作り直したときは、redraw() で層の直後に
 # 置いた目印 ("anchor:<層>") の直下へ戻して重なり順を保つ。
 _LAYERS = ("clips", "track", "strip", "range", "bounds", "scenes", "keys", "wave",
-           "outline", "ruler", "markers", "playhead")
+           "outline", "ruler", "markers", "playhead", "cutter")
+
+# カットモードのカーソル (前から順に試す)。Tk の標準カーソルにハサミは無いので、
+# 細い十字にして、ハサミの記号は切断プレビュー線の横に描く。
+_CUT_CURSORS = ("tcross", "crosshair")
 
 
 class Timeline(tk.Canvas):
@@ -91,6 +96,8 @@ class Timeline(tk.Canvas):
         on_clip_select: Optional[Callable[[int], None]] = None,
         on_context: Optional[Callable[[float, int, int], None]] = None,
         on_view_change: Optional[Callable[[float, float], None]] = None,
+        on_cut: Optional[Callable[[float, bool], None]] = None,
+        cut_resolver: Optional[Callable[[float, bool], Optional[float]]] = None,
         **kwargs
     ) -> None:
         super().__init__(
@@ -106,12 +113,22 @@ class Timeline(tk.Canvas):
         self._on_clip_select = on_clip_select
         self._on_context = on_context
         self._on_view_change = on_view_change
+        # カット: on_cut(秒, exact) を呼ぶ。exact はシーンの切り替わりへ吸着した
+        # ことを示す (その位置からさらにキーフレームへ動かさない)。
+        # cut_resolver(秒, exact) は実際に切られる位置 (切れないなら None) を返し、
+        # プレビュー線をその位置に出すのに使う。
+        self._on_cut = on_cut
+        self._cut_resolver = cut_resolver
+        self._cut_mode = False
+        self._cut_hover: Optional[Tuple[float, float]] = None     # マウスの (x, y)
+        self._cut_cursor: Optional[str] = None
 
         self._duration = 0.0
         self._position = 0.0
         self._in: Optional[float] = None
         self._out: Optional[float] = None
         self._clips: List[Tuple[float, float]] = []
+        self._clip_enabled: List[bool] = []     # 書き出し対象のチェック
         self._keyframes: List[float] = []
         self._scenes: List[float] = []
         self._scrubbing = False
@@ -147,6 +164,7 @@ class Timeline(tk.Canvas):
         self.bind("<B1-Motion>", self._on_drag)
         self.bind("<ButtonRelease-1>", self._on_release)
         self.bind("<Motion>", self._on_motion)
+        self.bind("<Leave>", self._on_leave)
         # 右クリック (macOS は 2 番ボタンと Control+クリックも)
         for sequence in ("<Button-3>", "<Button-2>", "<Control-Button-1>"):
             if sequence == "<Button-2>" and sys.platform != "darwin":
@@ -276,14 +294,19 @@ class Timeline(tk.Canvas):
         self._update_range()
         self._update_wave_active()
         self._update_markers()
+        self._update_cutter()
 
-    def set_clips(self, clips: Sequence[Tuple[float, float]]) -> None:
-        self._clips = [(float(a), float(b)) for a, b in clips]
+    def set_clips(self, clips: Sequence[Sequence]) -> None:
+        """登録済みクリップ。(開始, 終了) か (開始, 終了, 書き出し対象か) の並び。"""
+        self._clips = [(float(c[0]), float(c[1])) for c in clips]
+        self._clip_enabled = [bool(c[2]) if len(c) > 2 else True for c in clips]
         self._rebuild_layer("clips")
+        self._update_cutter()       # 切ったばかりの位置はもう切れない
 
     def set_keyframes(self, keyframes: Sequence[float]) -> None:
         self._keyframes = list(keyframes)
         self._rebuild_layer("keys")
+        self._update_cutter()
 
     def set_thumbnails(self, images: Sequence) -> None:
         """フィルムストリップ用のサムネイルを差し替える。"""
@@ -335,6 +358,80 @@ class Timeline(tk.Canvas):
     @property
     def scrubbing(self) -> bool:
         return self._scrubbing
+
+    # ------------------------------------------------------------------
+    # カットモード
+    # ------------------------------------------------------------------
+    @property
+    def cut_mode(self) -> bool:
+        return self._cut_mode
+
+    def set_cut_mode(self, active: bool) -> None:
+        """クリックでカットするモードの ON/OFF。
+
+        ON の間はクリックがシーク (スクラブ) ではなくカットになり、
+        マウスの位置に切断プレビュー線とハサミの記号を出す。
+        """
+        active = bool(active)
+        if active == self._cut_mode:
+            return
+        self._cut_mode = active
+        if active:
+            try:        # マウスがすでに帯の上にあれば、すぐ線を出す
+                x = self.winfo_pointerx() - self.winfo_rootx()
+                y = self.winfo_pointery() - self.winfo_rooty()
+            except tk.TclError:
+                x = y = -1
+            inside = 0 <= x < self.winfo_width() and 0 <= y < self.winfo_height()
+            self._cut_hover = (float(x), float(y)) if inside else None
+        else:
+            self._cut_hover = None
+        self._set_cursor(self._cut_cursor_name() if active else "")
+        self._update_cutter()
+
+    def _cut_cursor_name(self) -> str:
+        """この環境で使えるカット用カーソル (最初に 1 度だけ調べる)。"""
+        if self._cut_cursor is None:
+            self._cut_cursor = ""
+            current = str(self.cget("cursor"))
+            for name in _CUT_CURSORS:
+                try:
+                    self.configure(cursor=name)
+                except tk.TclError:
+                    continue
+                self._cut_cursor = name
+                break
+            try:
+                self.configure(cursor=current)
+            except tk.TclError:
+                pass
+        return self._cut_cursor
+
+    def _set_cursor(self, wanted: str) -> None:
+        try:
+            if str(self.cget("cursor")) != wanted:
+                self.configure(cursor=wanted)
+        except tk.TclError:
+            pass
+
+    def _cut_seconds_at(self, x: float, y: float) -> Tuple[float, bool]:
+        """x の位置で切るときの秒数と、シーンの切り替わりへ吸着したかどうか。"""
+        scene = self.scene_near(x) if y <= self.TRACK_BOTTOM + 2 else None
+        if scene is not None:
+            return scene, True
+        return self._time_for(x), False
+
+    def cut_target(self, x: float, y: float = 0.0) -> Optional[float]:
+        """x の位置をクリックしたら実際に切られる秒数 (切れないなら None)。"""
+        if self._duration <= 0:
+            return None
+        seconds, exact = self._cut_seconds_at(x, y)
+        if self._cut_resolver is None:
+            return seconds
+        try:
+            return self._cut_resolver(seconds, exact)
+        except Exception:
+            return None
 
     def apply_theme(self) -> None:
         """テーマ変更後に呼ぶ。"""
@@ -484,16 +581,19 @@ class Timeline(tk.Canvas):
     # 各層
     # ------------------------------------------------------------------
     def _build_clips(self) -> None:
-        """登録済みクリップを角丸のピルとして帯の上に並べる。"""
-        tint = color("clip")
+        """登録済みクリップを角丸のピルとして帯の上に並べる。
+
+        チェックを外した (書き出さない) クリップは灰色にする。
+        """
+        tints = {True: color("clip"), False: color("keyframe")}
         height = self.RIBBON_BOTTOM - self.RIBBON_TOP
         view_start, view_end = self.view_range
-        for start, end in self._clips:
+        for (start, end), enabled in zip(self._clips, self._clip_enabled):
             if end < view_start or start > view_end:
                 continue
             x0, x1 = self._xc(start), self._xc(end)
             self._rounded_bar(x0, self.RIBBON_TOP, max(x1, x0 + 3),
-                              self.RIBBON_BOTTOM, height / 2.0, tint, "clips")
+                              self.RIBBON_BOTTOM, height / 2.0, tints[enabled], "clips")
 
     def _build_track(self) -> None:
         # トラック本体 (サムネイルがあればその下に隠れる)
@@ -873,11 +973,80 @@ class Timeline(tk.Canvas):
         except tk.TclError:
             self.redraw()
 
+    def _build_cutter(self) -> None:
+        """カットモードの切断プレビュー線。
+
+        マウスの位置 (吸着前) を細い破線で、実際に切られる位置を太い線で示し、
+        その横にハサミの記号とタイムコードを出す。切れない位置では線を淡くする。
+        """
+        tint = color("cut")
+        self._items["cutter"] = (
+            self.create_line(0, 0, 0, 0, fill=color("text_dim"), width=1, dash=(2, 2),
+                             state="hidden", tags="cutter"),
+            self.create_line(0, 0, 0, 0, fill=tint, width=2, state="hidden",
+                             tags="cutter"),
+            self.create_rectangle(0, 0, 0, 0, fill=color("panel"), outline=tint,
+                                  state="hidden", tags="cutter"),
+            self.create_text(0, 0, text="", fill=tint, font=(MONO_FAMILY, 9),
+                             state="hidden", tags="cutter"),
+        )
+        self._update_cutter()
+
+    def _update_cutter(self) -> None:
+        items = self._items.get("cutter")
+        if not items:
+            return
+        guide, blade, box, label = items
+        hover = self._cut_hover
+        if not self._cut_mode or hover is None or self._duration <= 0:
+            self._hide(items)
+            return
+        x, y = hover
+        raw_x = max(float(self.PAD), min(x, self._right()))
+        target = self.cut_target(x, y)
+        top = self.RIBBON_TOP - 2
+        bottom = max(self.TRACK_BOTTOM, self.WAVE_BOTTOM) + 3
+
+        if target is None:
+            tint, blade_x = color("text_dim"), raw_x
+            text = "✂ ここでは切れません"
+        else:
+            tint, blade_x = color("cut"), self._x_for(target)
+            text = "✂ " + format_timecode(target)
+            if abs(blade_x - raw_x) >= 1:
+                text += " 吸着"
+        self._place(guide, (raw_x, top, raw_x, bottom), visible=abs(blade_x - raw_x) >= 1)
+        self.itemconfigure(blade, fill=tint)
+        self._place(blade, (blade_x, top, blade_x, bottom),
+                    visible=self._visible_x(target) if target is not None else True)
+
+        # ラベルは線の右に出し、右端で収まらなければ左へ回す
+        self.itemconfigure(label, text=text, fill=tint)
+        self.itemconfigure(box, outline=tint)
+        self._place(label, (0, 0))
+        left, _top, right, _bottom = self.bbox(label) or (0, 0, 0, 0)
+        width = right - left
+        mid = (self.TRACK_TOP + self.TRACK_BOTTOM) / 2.0
+        anchor_x = max(float(self.PAD), min(blade_x, self._right()))   # 表示範囲外の吸着先
+        lx = anchor_x + 6
+        if lx + width + 4 > self._right():
+            lx = anchor_x - 6 - width
+        self.coords(label, lx + width / 2.0, mid)
+        self._place(box, (lx - 3, mid - 8, lx + width + 3, mid + 8))
+
     # ------------------------------------------------------------------
     # マウス操作
     # ------------------------------------------------------------------
     def _on_press(self, event) -> None:
         if self._duration <= 0:
+            return
+        if self._cut_mode:
+            # カットモード: クリックした位置で切る (シークもクリップ選択もしない)
+            self._cut_hover = (float(event.x), float(event.y))
+            if self._on_cut is not None:
+                seconds, exact = self._cut_seconds_at(event.x, event.y)
+                self._on_cut(seconds, exact)
+            self._update_cutter()
             return
         if event.y <= self.RIBBON_BOTTOM and self._on_clip_select is not None:
             index = self._clip_index_at(event.x)
@@ -914,15 +1083,23 @@ class Timeline(tk.Canvas):
             self._on_seek(seconds)
 
     def _on_motion(self, event) -> None:
-        """シーンマーカーの上では指のカーソルにして「押せる」ことを示す。"""
+        """シーンマーカーの上では指のカーソルにして「押せる」ことを示す。
+
+        カットモード中は常にカット用のカーソルにして、切断プレビュー線を動かす。
+        """
+        if self._cut_mode:
+            self._cut_hover = (float(event.x), float(event.y))
+            self._set_cursor(self._cut_cursor_name())
+            self._update_cutter()
+            return
         over = (event.y <= self.TRACK_BOTTOM + 2
                 and self.scene_near(event.x) is not None)
-        wanted = "hand2" if over else ""
-        try:
-            if str(self.cget("cursor")) != wanted:
-                self.configure(cursor=wanted)
-        except tk.TclError:
-            pass
+        self._set_cursor("hand2" if over else "")
+
+    def _on_leave(self, _event=None) -> None:
+        if self._cut_hover is not None:
+            self._cut_hover = None
+            self._update_cutter()
 
     def _on_context_click(self, event) -> str:
         if self._duration <= 0 or self._on_context is None:

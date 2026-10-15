@@ -360,17 +360,26 @@ class SceneAnalyzer:
 
 
 def nearest_keyframe(keyframes: List[float], seconds: float,
-                     tolerance: Optional[float] = None) -> Optional[float]:
-    """最も近いキーフレームの時刻を返す。見つからなければ None。"""
+                     tolerance: Optional[float] = None,
+                     low: Optional[float] = None,
+                     high: Optional[float] = None) -> Optional[float]:
+    """最も近いキーフレームの時刻を返す。見つからなければ None。
+
+    low / high を渡すと、その範囲 (両端を含む) にあるキーフレームだけから選ぶ。
+    """
     if not keyframes:
         return None
     import bisect
 
-    index = bisect.bisect_left(keyframes, seconds)
+    first = bisect.bisect_left(keyframes, low) if low is not None else 0
+    stop = bisect.bisect_right(keyframes, high) if high is not None else len(keyframes)
+    if first >= stop:
+        return None
+    index = bisect.bisect_left(keyframes, seconds, first, stop)
     candidates = []
-    if index < len(keyframes):
+    if index < stop:
         candidates.append(keyframes[index])
-    if index > 0:
+    if index > first:
         candidates.append(keyframes[index - 1])
     if not candidates:
         return None

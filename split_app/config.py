@@ -90,6 +90,8 @@ COLORS = {
     "wave":         ("#b0b7c4", "#4c5160"),
     "wave_active":  ("#007aff", "#0a84ff"),
     "scene":        ("#d9480f", "#ff922b"),
+    # カットモードの切断プレビュー線 (In/Out の赤・シーンの橙と見分けるマゼンタ)
+    "cut":          ("#c2255c", "#f06595"),
 }
 
 # 色付きボタンの上に載せる文字色。
@@ -266,6 +268,12 @@ NAME_TEMPLATE_VARIABLES = (
 # 結合書き出しのファイル名に付く接尾辞
 MERGE_SUFFIX = "_merged"
 
+# 書き出しの対象 (複数一括モード)。単一モードは常に In/Out の範囲を書き出す。
+EXPORT_SCOPE_ENABLED = "チェックしたクリップ"
+EXPORT_SCOPE_SELECTED = "選択中のクリップのみ"
+EXPORT_SCOPE_RANGE = "現在の In/Out 範囲"
+EXPORT_SCOPES = (EXPORT_SCOPE_ENABLED, EXPORT_SCOPE_SELECTED, EXPORT_SCOPE_RANGE)
+
 
 def is_frozen() -> bool:
     """PyInstaller などで固められた実行ファイルから起動しているか。"""
@@ -356,7 +364,7 @@ SETTINGS_TYPES = {
     "show_fps": _BOOL, "show_waveform": _BOOL, "name_template": _STR,
     "merge_clips": _BOOL, "notify_export": _BOOL, "loop": _BOOL, "clip_sort": _STR,
     "show_sidebar": _BOOL, "last_dir": _STR, "playlist_sort": _STR,
-    "proxy_preview": _BOOL, "detect_scenes": _BOOL,
+    "proxy_preview": _BOOL, "detect_scenes": _BOOL, "export_scope": _STR,
 }
 # 選択肢が決まっている項目 (この一覧に無い値は捨てる)
 SETTINGS_CHOICES = {
@@ -364,6 +372,7 @@ SETTINGS_CHOICES = {
     "container": OUTPUT_CONTAINERS,
     "audio_mode": AUDIO_MODES,
     "video_preset": VIDEO_PRESETS,
+    "export_scope": EXPORT_SCOPES,
 }
 _GEOMETRY_RE = re.compile(r"^\d{2,5}x\d{2,5}([+-]-?\d{1,6}[+-]-?\d{1,6})?$")
 

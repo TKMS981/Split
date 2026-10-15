@@ -27,15 +27,19 @@ except Exception:  # pragma: no cover - 環境依存
 
 from .. import logger as crash_log
 from .. import notifier
+from .. import pacing
 from .. import proxy as proxy_mod
 from .. import playlist as playlist_mod
 from .. import project as project_mod
 from ..analysis import (MediaAnalyzer, SceneAnalyzer, adjacent_scene,
                         nearest_keyframe, scene_bounds)
-from ..clips import SORT_MODES, SORT_TIME, Clip, ClipList, render_name, template_error
+from ..clips import (SORT_MODES, SORT_TIME, Clip, ClipList, CutPlan, plan_cut,
+                     render_name, template_error)
 from ..config import (APP_NAME, APP_VERSION, AUDIO_BOTH, AUDIO_MODES, COLORS,
                       DEFAULT_NAME_TEMPLATE, ENCODER_AUTO, ENCODER_AUTO_LABEL,
-                      ENCODER_CPU, ENCODER_CPU_LABEL, GIF_MAX_SECONDS,
+                      ENCODER_CPU, ENCODER_CPU_LABEL, EXPORT_SCOPE_ENABLED,
+                      EXPORT_SCOPE_RANGE, EXPORT_SCOPE_SELECTED, EXPORT_SCOPES,
+                      GIF_MAX_SECONDS,
                       KEYFRAME_SNAP_TOLERANCE, MERGE_SUFFIX, MIN_CLIP_DURATION,
                       NAME_TEMPLATE_VARIABLES, ON_CLIP_TEXT, ON_IN_TEXT,
                       ON_OUT_TEXT, OPEN_FILETYPES, OUTPUT_CONTAINERS,
@@ -44,7 +48,8 @@ from ..config import (APP_NAME, APP_VERSION, AUDIO_BOTH, AUDIO_MODES, COLORS,
                       SUPPORTED_EXTENSIONS, THEME_SYSTEM, THEMES,
                       VIDEO_PRESETS, last_settings_recovery, load_settings,
                       save_settings)
-from ..exporter import Exporter, plan_exports, plan_merge
+from ..exporter import (ExportSelection, Exporter, plan_exports, plan_merge,
+                        select_export)
 from ..ffmpeg_tools import (CropRect, ExportSettings, FFmpegNotFound,
                             VideoEncoder, choose_video_encoder,
                             detect_hardware_encoders, find_ffmpeg,
@@ -82,8 +87,10 @@ class SplitApp(_RootWindow):
     # 描画ループと状態更新ループを分ける。
     # 1 本のループに相乗りさせると、ラベル更新やタイムライン再描画のぶん
     # 周期が伸びてフレームを取りこぼす (60fps 動画が 30fps しか出なくなる)。
-    FRAME_POLL_MS = 3    # 届いたフレームを描くだけの軽いループ (約330Hz)
-    STATE_POLL_MS = 40   # タイムコード・解析・書き出しの更新 (25Hz)
+    # 間隔は状況で変える (pacing.py)。再生中は次のフレームの予定に合わせて
+    # 眠り、何もしていないときはゆっくり回す。操作があればすぐ起こし直す。
+    FRAME_POLL_MS = pacing.FRAME_POLL_MS    # フレームを待っているとき
+    STATE_POLL_MS = pacing.STATE_ACTIVE_MS  # 再生中・操作直後の状態更新 (25Hz)
 
     def __init__(self, instance=None) -> None:
         """instance は二重起動の受付 (single_instance.SingleInstance)。無くても動く。"""
@@ -126,8 +133,19 @@ class SplitApp(_RootWindow):
         self.keyframes: List[float] = []
         self._thumbnail_count = 0
         self._wave_ready = False
+        # 裏の解析が動いているか (状態表示の「…」と、状態ループの間隔に使う)
+        self._analysis_running = False
+        self._wave_running = False
         self._applied_mode = ""
         self._tick = 0
+        # 省電力: 操作の直後だけ定期処理を詰める期限 / 最後に外観を確かめた時刻 /
+        # プレビューが見えているか (最小化中は描かない)
+        self._active_until = 0.0
+        self._last_drift_check = 0.0
+        self._preview_visible = True
+        # 実行中のループ ("frame" / "state")。実行中のループを外から予約し直すと、
+        # 終わりに自分でも予約するので周回が二重になってしまう
+        self._loops_running: set = set()
 
         # source_path は ffmpeg へ渡す入力 (連結時はプレイリストのリストファイル)。
         # source_paths は実体のファイル一覧で、書き出しと保存はこちらを使う。
@@ -164,6 +182,8 @@ class SplitApp(_RootWindow):
         self._fps_window = time.perf_counter()
         self._resume_after_scrub = False
         self._selected_index: Optional[int] = None
+        # カットの取り消し用: (カット前の並び, カット後の並びの中身) を積む
+        self._cut_history: List[tuple] = []
         self._resize_job: Optional[str] = None
         self._status_job: Optional[str] = None
         self._frame_job: Optional[str] = None
@@ -210,10 +230,14 @@ class SplitApp(_RootWindow):
         self.show_wave_var = tk.BooleanVar(
             value=self.settings.get("show_waveform", True))
         self.crop_var = tk.BooleanVar(value=False)      # クロップ編集モード
+        self.cut_var = tk.BooleanVar(value=False)       # タイムラインのカッターモード
         self.crop_info_var = tk.StringVar(value="全体")
         self.name_template_var = tk.StringVar(
             value=self.settings.get("name_template", DEFAULT_NAME_TEMPLATE))
         self.merge_var = tk.BooleanVar(value=self.settings.get("merge_clips", False))
+        # 複数一括モードで何を書き出すか (チェックした / 選択中 / In/Out)
+        self.export_scope_var = tk.StringVar(
+            value=self.settings.get("export_scope", EXPORT_SCOPE_ENABLED))
         self.notify_var = tk.BooleanVar(value=self.settings.get("notify_export", True))
         self.loop_var = tk.BooleanVar(value=self.settings.get("loop", False))
         self.proxy_var = tk.BooleanVar(value=self.settings.get("proxy_preview", True))
@@ -250,6 +274,8 @@ class SplitApp(_RootWindow):
         # 外すのは循環参照の検出だけで、参照カウントによる解放は従来どおり行われる。
         gc.collect()
         gc.freeze()
+        # シーク・再生などの操作があったら、ゆっくり回っているループを起こす
+        self.engine.on_activity = self._on_engine_activity
         self._frame_job = self.after(self.FRAME_POLL_MS, self._frame_loop)
         self._state_job = self.after(self.STATE_POLL_MS, self._state_loop)
 
@@ -326,6 +352,15 @@ class SplitApp(_RootWindow):
                                   command=lambda: self.timeline.zoom(0.5))
         timeline_menu.add_command(label="全体を表示", accelerator=accel + "0",
                                   command=lambda: self.timeline.zoom_to_fit())
+        timeline_menu.add_separator()
+        timeline_menu.add_checkbutton(label="カッターモード（クリックでカット）",
+                                      accelerator="C", variable=self.cut_var,
+                                      command=lambda: self.toggle_cut_mode(
+                                          bool(self.cut_var.get())))
+        timeline_menu.add_command(label="再生ヘッドの位置でカット", accelerator=accel + "B",
+                                  command=self.cut_at_playhead)
+        timeline_menu.add_command(label="カットを取り消す", accelerator=accel + "Z",
+                                  command=self.undo_cut)
         timeline_menu.add_separator()
         timeline_menu.add_command(label="前のシーンへ", accelerator="[",
                                   command=lambda: self.jump_scene(-1))
@@ -457,7 +492,8 @@ class SplitApp(_RootWindow):
         self.timeline = Timeline(
             frame, on_seek=self._on_timeline_seek, on_scrub=self._on_scrub,
             on_clip_select=self._select_clip_index,
-            on_context=self._on_timeline_context)
+            on_context=self._on_timeline_context,
+            on_cut=self._on_timeline_cut, cut_resolver=self._resolve_cut)
         self.timeline.grid(row=0, column=0, sticky="ew", padx=(PAD_SECTION - 14, 0),
                            pady=(4, 0))
 
@@ -533,7 +569,7 @@ class SplitApp(_RootWindow):
         """In/Out と、カット位置を詰めるための道具を 2 行にまとめる。
 
         1 行目: In / Out / 長さ / リセット
-        2 行目: キーフレーム吸着 / ループ / 確認再生 / クロップ
+        2 行目: カッター / キーフレーム吸着 / ループ / 確認再生 / クロップ
         """
         frame = ctk.CTkFrame(parent, fg_color=COLORS["panel_alt"], corner_radius=0)
         frame.grid(row=row, column=0, sticky="ew")
@@ -578,6 +614,13 @@ class SplitApp(_RootWindow):
         # --- 2 行目 --------------------------------------------------
         tools = ctk.CTkFrame(frame, fg_color="transparent")
         tools.pack(fill="x", padx=(PAD_SECTION, 10), pady=(0, 8))
+
+        # カッター: ON の間はタイムラインのクリックが「その位置でカット」になる。
+        # この行は最小幅のウィンドウでほぼ埋まっているので、再生操作の
+        # ボタンと同じ幅のアイコンだけにする (説明はメニューとステータスに出す)
+        self.cut_button = self._small_button(
+            tools, "✂", lambda: self.toggle_cut_mode(), 34, font=font(15))
+        self.cut_button.pack(side="left", padx=(0, 8))
 
         self.snap_check = ctk.CTkCheckBox(
             tools, text="KF 吸着", variable=self.snap_var,
@@ -685,19 +728,25 @@ class SplitApp(_RootWindow):
         table_wrap.grid_columnconfigure(0, weight=1)
 
         # 幅が限られるので、In/Out は 1 時間未満なら mm:ss.mmm で出し、
-        # 出力名とメモは 1 列にまとめる (_refresh_clip_table)
-        columns = ("no", "in", "out", "dur", "label")
+        # 出力名とメモは 1 列にまとめる (_refresh_clip_table)。
+        # 先頭の列は「書き出し対象のチェックボックス + 番号」。Treeview に
+        # チェックボックスの部品は無いので記号で描き、クリックで切り替える
+        # (見出しのクリックで全件)。番号と同じ列にしているのは、列を増やすと
+        # 最小幅のサイドパネルで In/Out の時刻が欠けてしまうため。
+        columns = ("on", "in", "out", "dur", "label")
         self.tree = ttk.Treeview(
             table_wrap, columns=columns, show="headings", style="Split.Treeview",
             selectmode="browse", height=4)
-        headings = (("no", "#", 22), ("in", "In", 80), ("out", "Out", 80),
-                    ("dur", "長さ", 80), ("label", "名前 / メモ", 36))
+        headings = (("on", self.CHECK_ON + " #", 40), ("in", "In", 80),
+                    ("out", "Out", 80), ("dur", "長さ", 80), ("label", "名前 / メモ", 18))
         for key, title, width in headings:
             self.tree.heading(key, text=title)
             self.tree.column(key, width=width, minwidth=width,
                              anchor="w" if key == "label" else "center",
                              stretch=(key == "label"))
+        self.tree.heading("on", command=self.toggle_all_clips_enabled)
         self.tree.grid(row=0, column=0, sticky="nsew")
+        self.tree.bind("<Button-1>", self._on_tree_click)
         self.tree.bind("<<TreeviewSelect>>", self._on_tree_select)
         self.tree.bind("<Double-1>", self._on_tree_double_click)
         # 右クリック (macOS の 2 本指クリック / Control+クリックを含む) で操作メニュー
@@ -731,6 +780,13 @@ class SplitApp(_RootWindow):
         self.clip_menu.add_command(label="メモを編集…", command=self.edit_selected_note)
         self.clip_menu.add_command(label="In/Out に読み込む",
                                    command=self._on_tree_double_click)
+        self.clip_menu.add_separator()
+        self.clip_menu.add_command(label="書き出し対象のチェックを切り替え",
+                                   command=self.toggle_selected_clip_enabled)
+        self.clip_menu.add_command(label="すべてチェック",
+                                   command=lambda: self.set_all_clips_enabled(True))
+        self.clip_menu.add_command(label="すべてのチェックを外す",
+                                   command=lambda: self.set_all_clips_enabled(False))
         self.clip_menu.add_separator()
         self.clip_menu.add_command(label="一括リネーム…", command=self.rename_all_clips)
         sort_menu = tk.Menu(self.clip_menu, tearoff=0)
@@ -788,8 +844,15 @@ class SplitApp(_RootWindow):
         self._toolbar_label(body, "音声").grid(row=3, column=0, sticky="w", padx=(0, 6))
         self.audio_menu = option_menu(self.audio_mode_var, AUDIO_MODES, 1, 3, columnspan=3)
 
+        # 書き出す対象 (複数一括モードのときだけ出す。単一モードは常に In/Out)
+        self.scope_label = self._toolbar_label(body, "対象")
+        self.scope_label.grid(row=4, column=0, sticky="w", padx=(0, 6))
+        self.scope_menu = option_menu(self.export_scope_var, EXPORT_SCOPES, 1, 4,
+                                      columnspan=3)
+        self.scope_menu.configure(command=self._on_export_scope_change)
+
         checks = ctk.CTkFrame(body, fg_color="transparent")
-        checks.grid(row=4, column=0, columnspan=4, sticky="ew", pady=(6, 8))
+        checks.grid(row=5, column=0, columnspan=4, sticky="ew", pady=(6, 8))
         self.copy_check = ctk.CTkCheckBox(
             checks, text="高速無劣化カット", variable=self.copy_var,
             font=font(12), checkbox_width=18, checkbox_height=18,
@@ -805,7 +868,7 @@ class SplitApp(_RootWindow):
 
         # --- 進捗と実行ボタン ---
         progress_row = ctk.CTkFrame(body, fg_color="transparent")
-        progress_row.grid(row=5, column=0, columnspan=4, sticky="ew", pady=(0, 6))
+        progress_row.grid(row=6, column=0, columnspan=4, sticky="ew", pady=(0, 6))
         progress_row.grid_columnconfigure(0, weight=1)
         # 進捗バーは角丸のピル形に (0 の直角はこの画面で唯一浮いていた)
         self.progress = ctk.CTkProgressBar(
@@ -818,7 +881,7 @@ class SplitApp(_RootWindow):
             row=0, column=1, padx=(10, 0))
 
         buttons = ctk.CTkFrame(body, fg_color="transparent")
-        buttons.grid(row=6, column=0, columnspan=4, sticky="ew")
+        buttons.grid(row=7, column=0, columnspan=4, sticky="ew")
         buttons.grid_columnconfigure(0, weight=1)
         self.export_button = ctk.CTkButton(
             buttons, text="書き出し", height=38, font=font(14, "bold"),
@@ -1028,7 +1091,14 @@ class SplitApp(_RootWindow):
                 lambda: self.engine.seek(max(0.0, self.engine.duration - 0.05))),
             "<Delete>": lambda e: self._guard(self.remove_selected_clip),
             "<BackSpace>": lambda e: self._guard(self.remove_selected_clip),
-            "<Escape>": lambda e: self._guard(self.cancel_export),
+            "<Escape>": lambda e: self._guard(self._on_escape),
+            # ⌘C / Ctrl+C (コピーの癖) ではカッターモードを切り替えない
+            "<c>": lambda e: None if self._has_command_modifier(e)
+            else self._guard(self.toggle_cut_mode),
+            "<Control-b>": lambda e: self._guard(self.cut_at_playhead),
+            "<Command-b>": lambda e: self._guard(self.cut_at_playhead),
+            "<Control-z>": lambda e: self._guard(self.undo_cut),
+            "<Command-z>": lambda e: self._guard(self.undo_cut),
             "<Control-o>": lambda e: self._guard(self.open_video),
             "<Command-o>": lambda e: self._guard(self.open_video),
             "<Control-O>": lambda e: self._guard(self.open_folder),
@@ -1059,6 +1129,15 @@ class SplitApp(_RootWindow):
                 self.bind_all(sequence, handler)
             except tk.TclError:
                 pass
+
+    @staticmethod
+    def _has_command_modifier(event) -> bool:
+        """Ctrl (macOS は ⌘ も) が押されているか。
+
+        Windows では NumLock が Mod1 として届くので、Mod1 を見るのは macOS だけ。
+        """
+        mask = 0x4 | (0x8 if sys.platform == "darwin" else 0)
+        return bool(getattr(event, "state", 0) & mask)
 
     def _guard(self, action):
         """入力欄にフォーカスがあるときはショートカットを無効化する。"""
@@ -1103,7 +1182,17 @@ class SplitApp(_RootWindow):
         return event.action if event is not None else None
 
     def _on_drop(self, event=None):
-        """ドロップされたファイルのうち、対応形式の最初の 1 件を読み込む。"""
+        """ドロップを受け取る。中身の処理は、ドロップの処理が終わってから行う。
+
+        ここ (tkdnd のドロップ処理の中) でダイアログを開いてはいけない。
+        macOS (Cocoa) も Windows (OLE) も、ドロップの処理が戻るまでドラッグ元
+        (Finder / エクスプローラー) を待たせている。その中で並び順の確認
+        ダイアログや読み込みの進捗ダイアログ (どちらもモーダルで、入れ子の
+        イベントループと grab を使う) を出すと、ドラッグが終わらないまま
+        アプリとドラッグ元の両方が応答しなくなる。1 本なら即座に読み込みが
+        終わってダイアログを出さないので、「2 本以上を落とすと固まる」
+        症状になっていた。
+        """
         self._on_drop_leave()
         if event is None:
             return None
@@ -1111,12 +1200,22 @@ class SplitApp(_RootWindow):
             paths = [str(p) for p in self.tk.splitlist(event.data)]
         except tk.TclError:
             paths = [event.data]
+        action = getattr(event, "action", None)
+        # ドロップを先に完了させ、ダイアログや読み込みは次のイベントで行う
+        self.after(1, lambda: self._open_dropped(paths))
+        return action
+
+    def _open_dropped(self, paths: Sequence[str]) -> None:
+        """ドロップされたものを開く (フォルダなら連続タイムライン、複数なら並べて連結)。"""
+        if self._loading:
+            self._set_status("読み込み中です。終わるまでお待ちください。", error=True)
+            return
 
         folders = [p for p in paths if os.path.isdir(p)]
         if folders:
             # フォルダを落とされたら連続タイムラインとして読み込む
             self.load_folder(folders[0])
-            return event.action
+            return
 
         videos = [p for p in paths
                   if os.path.splitext(p)[1].lower() in SUPPORTED_EXTENSIONS
@@ -1124,7 +1223,7 @@ class SplitApp(_RootWindow):
         if not videos:
             self._set_status(
                 "対応していないファイルです（MP4 / MOV / AVI / MKV / WebM）。", error=True)
-            return event.action
+            return
 
         if len(videos) > 1:
             # 複数ファイルのドロップは「連結タイムライン」として扱う
@@ -1132,11 +1231,10 @@ class SplitApp(_RootWindow):
                                     os.path.dirname(videos[0])).show()
             if not chosen:
                 self._set_status("読み込みを取りやめました。")
-                return event.action
+                return
             self.load_sources(chosen[0])
         else:
             self.load_video(videos[0])
-        return event.action
 
     # ==================================================================
     # テーマ
@@ -1157,6 +1255,7 @@ class SplitApp(_RootWindow):
         """CTk が自動更新しない部分 (tk.Canvas / ttk) の色を貼り直す。"""
         self._applied_mode = current_mode()
         setup_ttk_styles(self)          # Treeview は ttk なので再設定が要る
+        self._style_clip_rows()
         self.timeline.apply_theme()
         self.canvas.configure(bg=color("preview_bg"),
                               highlightbackground=color("border"),
@@ -1708,6 +1807,7 @@ class SplitApp(_RootWindow):
             new_playlist.boundaries() if new_playlist else [])
         self.analysis_var.set("解析中…")
         self._keyframe_progress = None
+        self._analysis_running = True
         self.analyzer.start(
             source_path, duration, self.engine.size,
             parts=([(part.path, part.start) for part in new_playlist.parts]
@@ -1875,7 +1975,7 @@ class SplitApp(_RootWindow):
         low, high = self._range()
         return project_mod.ProjectData(
             paths=list(self.source_paths),
-            clips=[Clip(c.start, c.end, c.name, c.note, c.seq) for c in self.clips],
+            clips=[clip.copy() for clip in self.clips],
             in_point=low, out_point=high,
             position=self.engine.position if self.engine.is_loaded else 0.0,
             output_dir=self.output_dir_var.get().strip(),
@@ -2222,7 +2322,8 @@ class SplitApp(_RootWindow):
         if error:
             self._set_status(error, error=True)
             return
-        clip.name = self.clips[index].name
+        # 範囲だけを差し替え、名前・メモ・通し番号・書き出し対象のチェックは残す
+        clip = self.clips[index].copy(clip.start, clip.end)
         self.clips.replace(index, clip)
         self._refresh_clip_table(select=index)
         self._set_status("選択中の項目を現在の In/Out で更新しました。")
@@ -2327,6 +2428,7 @@ class SplitApp(_RootWindow):
 
     def _refresh_clip_table(self, select: Optional[int] = None) -> None:
         self.tree.delete(*self.tree.get_children())
+        self._style_clip_rows()
         for index, clip in enumerate(self.clips, start=1):
             # サイドパネルは幅が限られるので、1 時間未満の In/Out は mm:ss.mmm、
             # 出力名とメモは 1 列にまとめる
@@ -2335,11 +2437,13 @@ class SplitApp(_RootWindow):
                 label += " — " + clip.note
             self.tree.insert(
                 "", "end", iid=str(index - 1),
-                values=(index, format_duration(clip.start), format_duration(clip.end),
+                tags=() if clip.enabled else ("off",),
+                values=("{} {}".format(self.CHECK_ON if clip.enabled else self.CHECK_OFF,
+                                       index),
+                        format_duration(clip.start), format_duration(clip.end),
                         clip.duration_tc, label))
-        self.timeline.set_clips([(c.start, c.end) for c in self.clips])
-        self.clip_summary.configure(text="{} 件 · 計 {}".format(
-            len(self.clips), format_duration(self.clips.total_duration)))
+        self.timeline.set_clips([(c.start, c.end, c.enabled) for c in self.clips])
+        self._update_clip_summary()
 
         if select is not None and 0 <= select < len(self.clips):
             iid = str(select)
@@ -2353,15 +2457,85 @@ class SplitApp(_RootWindow):
     def _on_tree_select(self, _event=None) -> None:
         selection = self.tree.selection()
         self._selected_index = int(selection[0]) if selection else None
+        if self.export_scope_var.get() == EXPORT_SCOPE_SELECTED:
+            self._update_export_button()
 
-    def _on_tree_double_click(self, _event=None) -> None:
-        if self._selected_index is None:
+    # ------------------------------------------------------------------
+    # 書き出し対象のチェック
+    # ------------------------------------------------------------------
+    CHECK_ON = "☑"
+    CHECK_OFF = "☐"
+
+    def _style_clip_rows(self) -> None:
+        """チェックを外した行は文字を淡くする (テーマ切り替えのたびに貼り直す)。"""
+        try:
+            self.tree.tag_configure("off", foreground=color("text_dim"))
+        except tk.TclError:
+            pass
+
+    def _update_clip_summary(self) -> None:
+        total, enabled = len(self.clips), self.clips.enabled_count
+        if enabled == total:
+            text = "{} 件 · 計 {}".format(total, format_duration(self.clips.total_duration))
+        else:
+            # 外した項目があるときは、書き出すぶんの件数と長さを出す
+            text = "{} / {} 件 · 計 {}".format(
+                enabled, total, format_duration(self.clips.enabled_duration))
+        self.clip_summary.configure(text=text)
+
+    def _on_tree_click(self, event) -> Optional[str]:
+        """チェックボックスの列のクリックで、その行の書き出し対象を切り替える。"""
+        if self.tree.identify_region(event.x, event.y) != "cell":
+            return None
+        if self.tree.identify_column(event.x) != "#1":
+            return None
+        row = self.tree.identify_row(event.y)
+        if not row:
+            return None
+        self.set_clip_enabled(int(row), not self.clips[int(row)].enabled)
+        return "break"          # 選択は動かさない (チェックだけを素早く付け外しできる)
+
+    def set_clip_enabled(self, index: int, enabled: bool) -> None:
+        if not 0 <= index < len(self.clips):
             return
+        if not self.clips.set_enabled(index, enabled):
+            return
+        self._refresh_clip_table(select=self._selected_index)
+        self._set_status("{} 番を書き出し対象に{}（{} / {} 件）。".format(
+            index + 1, "含めました" if enabled else "含めません",
+            self.clips.enabled_count, len(self.clips)))
+
+    def toggle_selected_clip_enabled(self) -> None:
+        index = self._selected_index
+        if index is None or not 0 <= index < len(self.clips):
+            self._set_status("切り替える項目を選択してください。", error=True)
+            return
+        self.set_clip_enabled(index, not self.clips[index].enabled)
+
+    def set_all_clips_enabled(self, enabled: bool) -> None:
+        if not len(self.clips):
+            return
+        self.clips.set_all_enabled(enabled)
+        self._refresh_clip_table(select=self._selected_index)
+        self._set_status("すべての項目を書き出し対象に{}。".format(
+            "しました" if enabled else "しません"))
+
+    def toggle_all_clips_enabled(self) -> None:
+        """チェック列の見出し: 1 件でも外れていれば全部入れ、全部入っていれば全部外す。"""
+        self.set_all_clips_enabled(self.clips.enabled_count < len(self.clips))
+
+    def _on_tree_double_click(self, event=None) -> Optional[str]:
+        # チェック列の素早い 2 回クリックは「付けて外す」なので読み込まない
+        if event is not None and self.tree.identify_column(event.x) == "#1":
+            return "break"
+        if self._selected_index is None:
+            return None
         clip = self.clips[self._selected_index]
         self.in_point, self.out_point = clip.start, clip.end
         self._sync_in_out()
         self._goto(clip.start)
         self._set_status("選択したクリップを In/Out に読み込みました。")
+        return None
 
     def _select_clip_index(self, index: int) -> None:
         if 0 <= index < len(self.clips):
@@ -2395,29 +2569,42 @@ class SplitApp(_RootWindow):
         except OSError as exc:
             self._set_status("フォルダを開けませんでした: {}".format(exc), error=True)
 
-    def _collect_clips(self) -> Optional[List[Clip]]:
-        """現在のモードに応じて書き出すクリップ一覧を返す。"""
-        if self.mode_var.get() == MODE_SINGLE:
-            clip = self.current_clip()
-            if clip is None:
-                self._set_status("In/Out を指定してください。", error=True)
-                return None
-            error = clip.validate(self.engine.duration)
-            if error:
-                messagebox.showwarning(APP_NAME, error)
-                return None
-            return [clip]
+    def _export_scope(self) -> str:
+        """実際に使う書き出し対象。単一モードは常に In/Out の範囲。"""
+        if self.mode_var.get() != MODE_BATCH:
+            return EXPORT_SCOPE_RANGE
+        scope = self.export_scope_var.get()
+        return scope if scope in EXPORT_SCOPES else EXPORT_SCOPE_ENABLED
 
-        if not len(self.clips):
-            messagebox.showwarning(
-                APP_NAME, "リストが空です。In/Out を指定して「＋ リストに追加」を押してください。")
+    def _export_selection(self) -> ExportSelection:
+        """いまの状態で書き出すクリップ (exporter.select_export に任せる)。"""
+        low, high = self._range()
+        in_out = (low, high) if low is not None and high is not None else None
+        return select_export(self.clips, self._export_scope(),
+                             selected=self._selected_index, in_out=in_out,
+                             media_duration=self.engine.duration)
+
+    def _collect_clips(self) -> Optional[ExportSelection]:
+        """書き出す対象を決める。書き出せないときは理由を伝えて None。"""
+        selection = self._export_selection()
+        if selection.error:
+            if self._export_scope() == EXPORT_SCOPE_RANGE and self.in_point is None:
+                self._set_status(selection.error, error=True)
+            else:
+                messagebox.showwarning(APP_NAME, selection.error)
             return None
-        for index, clip in enumerate(self.clips, start=1):
-            error = clip.validate(self.engine.duration)
-            if error:
-                messagebox.showwarning(APP_NAME, "{} 番目のクリップ: {}".format(index, error))
-                return None
-        return self.clips.items
+        return selection
+
+    def _on_export_scope_change(self, value: str = "") -> None:
+        scope = value or self.export_scope_var.get()
+        self.settings["export_scope"] = scope
+        self._update_ui_state()
+        hints = {
+            EXPORT_SCOPE_ENABLED: "チェックの入ったクリップをすべて書き出します。",
+            EXPORT_SCOPE_SELECTED: "一覧で選択しているクリップだけを書き出します。",
+            EXPORT_SCOPE_RANGE: "リストに関係なく、いまの In/Out の範囲を書き出します。",
+        }
+        self._set_status("書き出し対象: {} — {}".format(scope, hints.get(scope, "")))
 
     def start_export(self) -> None:
         if self.exporter is not None and self.exporter.is_alive():
@@ -2431,9 +2618,10 @@ class SplitApp(_RootWindow):
             messagebox.showerror(APP_NAME, str(exc))
             return
 
-        clips = self._collect_clips()
-        if not clips:
+        selection = self._collect_clips()
+        if selection is None:
             return
+        clips = [clip for _number, clip in selection.targets]
 
         output_dir = self.output_dir_var.get().strip() or os.path.dirname(self.source_path)
         try:
@@ -2459,15 +2647,17 @@ class SplitApp(_RootWindow):
         # 出力名の基準は「実体のファイル」。連結タイムラインではリスト
         # ファイルが入力なので、そのままだと一時ファイル名が出力名になる。
         naming = self._naming_path()
-        items = plan_exports(naming, clips, output_dir, settings,
-                             name_template=template, resolver=self._segments_for)
+        items = plan_exports(naming, selection.clips, output_dir, settings,
+                             name_template=template, resolver=self._segments_for,
+                             only=selection.only)
         crossing = sum(1 for item in items if len(item.segments) > 1)
 
         # 結合は 2 件以上のときだけ意味がある (1 件なら通常の書き出しと同じ)
         merge_destination = ""
         if self.merge_var.get() and len(clips) > 1:
-            merge_destination = plan_merge(naming, clips, output_dir,
-                                           settings, name_template=template)
+            merge_destination = plan_merge(naming, selection.clips, output_dir,
+                                           settings, name_template=template,
+                                           only=selection.only)
 
         self.engine.pause()
         self._update_play_button()
@@ -2669,15 +2859,23 @@ class SplitApp(_RootWindow):
         """
         if self._closing:
             return
+        shown = False
+        self._loops_running.add("frame")
         try:
             frame = self.engine.poll_frame()
             if frame is not None:
-                self._show_frame(frame[1])
+                shown = True
+                if self._preview_visible:
+                    self._show_frame(frame[1])
                 self._shown_frames += 1
         finally:
             # 例外が出ても次を予約する (例外自体は Tk 経由でクラッシュレポートへ)
+            self._loops_running.discard("frame")
             if not self._closing:
-                self._frame_job = self.after(self.FRAME_POLL_MS, self._frame_loop)
+                delay = pacing.frame_delay(
+                    self.engine.is_playing, shown, self.engine.frame_duration,
+                    time.monotonic() < self._active_until)
+                self._frame_job = self.after(delay, self._frame_loop)
 
     def _state_loop(self) -> None:
         """描画以外の更新をまとめて行うループ (25Hz)。
@@ -2687,13 +2885,54 @@ class SplitApp(_RootWindow):
         """
         if self._closing:
             return
+        self._loops_running.add("state")
         try:
             self._state_tick()
         finally:
             # 途中で例外が出ても止めない。以前は 1 回の例外でこのループが止まり、
             # タイムコードや書き出しの進捗がそれきり更新されなくなっていた
+            self._loops_running.discard("state")
             if not self._closing:
-                self._state_job = self.after(self.STATE_POLL_MS, self._state_loop)
+                self._state_job = self.after(self._state_interval(), self._state_loop)
+
+    def _state_interval(self) -> int:
+        exporting = self.exporter is not None and self.exporter.is_alive()
+        return pacing.state_delay(
+            self.engine.is_playing, time.monotonic() < self._active_until,
+            exporting, self._background_busy())
+
+    def _on_engine_activity(self) -> None:
+        """シーク・再生などの直後: ゆっくり回っているループを今すぐ起こす。
+
+        一時停止中は描画ループを 100ms、状態ループを 250ms 間隔に落として
+        いるので、そのままだとシークの結果が出るまで最大でそれだけ待たされる。
+        """
+        if self._closing:
+            return
+        self._active_until = time.monotonic() + pacing.ACTIVITY_HOLD
+        for name, attr, callback, delay in (
+                ("frame", "_frame_job", self._frame_loop, self.FRAME_POLL_MS),
+                ("state", "_state_job", self._state_loop, 1)):
+            if name in self._loops_running:
+                continue        # 終わりに自分で (詰めた間隔で) 予約し直す
+            job = getattr(self, attr)
+            if job is not None:
+                try:
+                    self.after_cancel(job)
+                except Exception:
+                    pass
+            setattr(self, attr, self.after(delay, callback))
+
+    def _check_preview_visible(self) -> None:
+        """最小化されている間はフレームを描かず、縮小などの下ごしらえも止める。"""
+        try:
+            visible = bool(self.winfo_viewable()) and self.state() != "iconic"
+        except tk.TclError:
+            visible = True
+        if visible == self._preview_visible:
+            return
+        self._preview_visible = visible
+        self.engine.set_render_enabled(visible)
 
     def _state_tick(self) -> None:
         """状態ループ 1 回分の処理。
@@ -2706,8 +2945,10 @@ class SplitApp(_RootWindow):
                  self._poll_proxy, self._poll_scenes,
                  self._poll_exporter, self._poll_instance, self._poll_crashes,
                  self._run_pending_gc, self._update_fps_readout]
-        if self._tick % 12 == 0:      # 約 0.5 秒ごと
-            steps.append(self._check_appearance_drift)
+        now = time.monotonic()
+        if now - self._last_drift_check >= 0.5:   # 状態ループの間隔によらず 0.5 秒ごと
+            self._last_drift_check = now
+            steps += [self._check_appearance_drift, self._check_preview_visible]
         for step in steps:
             if self._closing:
                 return
@@ -3002,6 +3243,133 @@ class SplitApp(_RootWindow):
             self.timeline.set_scenes([])
             self._update_analysis_label()
 
+    # ==================================================================
+    # カット (タイムライン上のクリックで区間を分けてリストへ登録)
+    # ==================================================================
+    def toggle_cut_mode(self, active: Optional[bool] = None) -> None:
+        """カッターモードの ON/OFF。active を省くと反転する。"""
+        if active is None:
+            active = not self.timeline.cut_mode
+        if active and not self.engine.is_loaded:
+            self.cut_var.set(False)
+            self._set_status("先に動画を読み込んでください。", error=True)
+            return
+        self.cut_var.set(active)
+        self.timeline.set_cut_mode(active)
+        self.cut_button.configure(
+            fg_color=COLORS["accent"] if active else COLORS["panel"],
+            hover_color=COLORS["accent_hover"] if active else COLORS["hover"],
+            text_color="#ffffff" if active else COLORS["text"])
+        if active:
+            self._set_status(
+                "カッターモード: タイムラインをクリックした位置で区間を分け、"
+                "切り出しリストに登録します（C / Esc で終了）。")
+        else:
+            self._set_status("カッターモードを終了しました。")
+
+    def _on_escape(self) -> None:
+        """Esc: カッターモード中ならそれを抜け、そうでなければ書き出しを中止する。"""
+        if self.timeline.cut_mode:
+            self.toggle_cut_mode(False)
+        else:
+            self.cancel_export()
+
+    def _cut_plan(self, seconds: float, exact: bool = False) -> Optional[CutPlan]:
+        """seconds で切るときの計画 (切れないなら None)。
+
+        リストのクリップを含む位置ならそれを、含まなければ In/Out
+        (位置を含まないときは動画全体) のうち未登録の部分を分ける。
+        キーフレーム吸着が ON なら、分ける区間の内側のキーフレームへ寄せる。
+        exact (シーンの切り替わりへ吸着済み) のときは吸着しない。
+        """
+        if not self.engine.is_loaded:
+            return None
+        duration = self.engine.duration
+        seconds = max(0.0, min(float(seconds), duration))
+        low, high = self._range()
+        if low is None or high is None or not low < seconds < high:
+            low, high = 0.0, duration
+        snap = None if exact else self._snap_cut
+        return plan_cut(self.clips, seconds, (low, high), snap=snap)
+
+    def _snap_cut(self, seconds: float, low: float, high: float) -> float:
+        """カット位置の吸着。分ける区間 [low, high] の外のキーフレームへは寄せない。"""
+        if not self.snap_var.get() or not self.keyframes:
+            return seconds
+        snapped = nearest_keyframe(self.keyframes, seconds, KEYFRAME_SNAP_TOLERANCE,
+                                   low=low, high=high)
+        return seconds if snapped is None else snapped
+
+    def _resolve_cut(self, seconds: float, exact: bool) -> Optional[float]:
+        """タイムラインの切断プレビュー線用: 実際に切られる位置。"""
+        plan = self._cut_plan(seconds, exact)
+        return plan.at if plan is not None else None
+
+    def _on_timeline_cut(self, seconds: float, exact: bool) -> None:
+        self.cut_at(seconds, exact=exact)
+
+    def cut_at_playhead(self) -> None:
+        """再生ヘッドの位置でカットする (カッターモードでなくても使える)。"""
+        if not self.engine.is_loaded:
+            self._set_status("先に動画を読み込んでください。", error=True)
+            return
+        self.cut_at(self.engine.position)
+
+    def cut_at(self, seconds: float, exact: bool = False) -> bool:
+        """seconds の位置で区間を 2 つに分け、切り出しリストへ登録する。"""
+        if not self.engine.is_loaded:
+            return False
+        plan = self._cut_plan(seconds, exact)
+        if plan is None:
+            self._set_status(
+                "{} では切れません（区間の端に近すぎるか、分けられる区間がありません）。"
+                .format(format_timecode(seconds)), error=True)
+            return False
+
+        before = self.clips.snapshot()
+        made = self.clips.apply_cut(plan)
+        if not made:
+            self._set_status("{} では切れません。".format(format_timecode(plan.at)),
+                             error=True)
+            return False
+        self._cut_history.append((before, self.clips.fingerprint()))
+        del self._cut_history[:-50]
+
+        if self.mode_var.get() != MODE_BATCH:
+            self.mode_var.set(MODE_BATCH)
+            self._on_mode_change(MODE_BATCH)
+        self._refresh_clip_table(select=made[-1])
+
+        note = self._snap_note(plan.raw, plan.at) if plan.snapped else ""
+        if plan.base is not None:
+            message = "{} – {} を {} で分けて 2 件追加しました（計 {} 件）。".format(
+                format_timecode(plan.low), format_timecode(plan.high),
+                format_timecode(plan.at), len(self.clips))
+        else:
+            message = "{} で {} 件のクリップを分割しました（計 {} 件）。".format(
+                format_timecode(plan.at), len(made) // 2, len(self.clips))
+        self._set_status(message + note)
+        return True
+
+    def undo_cut(self) -> None:
+        """直前のカットを取り消す (カットの後にリストを変えていたら取り消さない)。"""
+        if not self._cut_history:
+            self._set_status("取り消せるカットはありません。")
+            return
+        before, after = self._cut_history[-1]
+        if self.clips.fingerprint() != after:
+            # カットの後で追加・削除・並べ替えなどをしている。戻すと
+            # その操作まで消えてしまうので、履歴ごと捨てる
+            self._cut_history.clear()
+            self._set_status("カットの後にリストが変更されたため、取り消せません。",
+                             error=True)
+            return
+        self._cut_history.pop()
+        self.clips.restore(before)
+        self._selected_index = None
+        self._refresh_clip_table()
+        self._set_status("カットを取り消しました（{} 件）。".format(len(self.clips)))
+
     def _scene_at(self, seconds: Optional[float] = None) -> Optional[Tuple[float, float]]:
         if not self.engine.is_loaded:
             return None
@@ -3144,6 +3512,8 @@ class SplitApp(_RootWindow):
             self._set_status("音声波形: ON")
         else:
             self.waveform.cancel()
+            self._wave_running = False
+            self._update_analysis_label()
             self._set_status("音声波形: OFF")
 
     def _start_waveform(self) -> None:
@@ -3153,6 +3523,7 @@ class SplitApp(_RootWindow):
         OFF のときは解析自体を行わない (無駄に ffmpeg を起こさない)。
         """
         self._wave_ready = False
+        self._wave_running = False
         if not self.show_wave_var.get() or not self.source_path:
             return
         # 連結タイムラインはリストファイルが毎回作り直されるので、元ファイル群の
@@ -3164,6 +3535,8 @@ class SplitApp(_RootWindow):
         if cached is not None:
             self.timeline.set_waveform(cached)
             self._wave_ready = True
+        else:
+            self._wave_running = True
 
     def _poll_waveform(self) -> None:
         """波形スレッドからの途中経過と完成品をタイムラインへ流す。"""
@@ -3175,7 +3548,8 @@ class SplitApp(_RootWindow):
             self.timeline.set_waveform(payload)
             if kind == "waveform_done":
                 self._wave_ready = payload is not None
-                self._update_analysis_label(done=True)
+                self._wave_running = False
+                self._update_analysis_label()
 
     def _poll_analyzer(self) -> None:
         """解析スレッドからの結果をタイムラインへ反映する。"""
@@ -3193,10 +3567,24 @@ class SplitApp(_RootWindow):
                 self.timeline.set_thumbnails(payload)
                 self._thumbnail_count = sum(1 for image in payload if image is not None)
             elif kind == "done":
+                self._analysis_running = False
                 self._request_gc("サムネイル生成の完了")
-            self._update_analysis_label(done=(kind == "done"))
+            self._update_analysis_label()
 
-    def _update_analysis_label(self, done: bool = False) -> None:
+    def _background_busy(self) -> bool:
+        """裏で解析・波形・シーン検出・プロキシ作成のどれかが動いているか。"""
+        return (self._analysis_running or self._wave_running
+                or getattr(self, "_scene_state", "") in ("running", "waiting")
+                or getattr(self, "_proxy_state", "") == "building")
+
+    def _update_analysis_label(self, done: Optional[bool] = None) -> None:
+        """解析状況の表示。末尾の「…」は、実際にどれかが動いている間だけ付ける。
+
+        以前は呼び出し側が渡す done で決めていたため、最後に呼んだのが
+        途中経過の通知だと、全部終わっても「…」が消えなかった。
+        """
+        if done is None:
+            done = not self._background_busy()
         parts = []
         progress = getattr(self, "_keyframe_progress", None)
         if progress is not None:
@@ -3383,7 +3771,7 @@ class SplitApp(_RootWindow):
         audio_state = "normal" if self.engine.has_audio else "disabled"
         self.mute_button.configure(state=audio_state)
         self.volume_slider.configure(state=audio_state)
-        for widget in (self.set_in_button, self.set_out_button,
+        for widget in (self.set_in_button, self.set_out_button, self.cut_button,
                        self.crop_button, self.crop_clear_button,
                        self.preroll_button, self.postroll_button):
             widget.configure(state=state)
@@ -3395,12 +3783,32 @@ class SplitApp(_RootWindow):
 
         self._set_clip_panel_visible(batch)
 
-        has_target = len(self.clips) > 0 if batch else loaded
-        self.export_button.configure(
-            state="normal" if (loaded and has_target and not exporting) else "disabled",
-            text="書き出し中…" if exporting else "書き出し")
+        if batch:
+            self.scope_label.grid()
+            self.scope_menu.grid()
+            self.scope_menu.configure(state="disabled" if exporting else "normal")
+        else:
+            self.scope_label.grid_remove()
+            self.scope_menu.grid_remove()
+        self._update_export_button()
         self.cancel_button.configure(state="normal" if exporting else "disabled")
         self._update_play_button()
+
+    def _update_export_button(self) -> None:
+        """書き出しボタンの状態と、書き出す件数の表示。"""
+        loaded = self.engine.is_loaded
+        exporting = self.exporter is not None and self.exporter.is_alive()
+        scope = self._export_scope()
+        has_target = loaded and (scope == EXPORT_SCOPE_RANGE or len(self.clips) > 0)
+        text = "書き出し"
+        if exporting:
+            text = "書き出し中…"
+        elif loaded and self.mode_var.get() == MODE_BATCH:
+            count = self._export_selection().count
+            if count:
+                text = "書き出し（{} 件）".format(count)
+        self.export_button.configure(
+            state="normal" if (has_target and not exporting) else "disabled", text=text)
 
     def _set_status(self, message: str, error: bool = False) -> None:
         self.status_var.set(message)
@@ -3435,6 +3843,9 @@ class SplitApp(_RootWindow):
             "Shift + ← / →  5 秒移動\n"
             "Home / End     先頭 / 末尾へ\n"
             "L              In-Out のループ再生\n"
+            "C              カッターモード切替（タイムラインのクリックでカット）\n"
+            "Ctrl(⌘) + B    再生ヘッドの位置でカット\n"
+            "Ctrl(⌘) + Z    カットを取り消す\n"
             "Delete         選択中のクリップを削除\n"
             "クリック        再生 / 一時停止（クロップ指定中はドラッグで範囲選択）\n"
             "Ctrl(⌘) + O          動画を開く\n"
@@ -3442,7 +3853,7 @@ class SplitApp(_RootWindow):
             "Ctrl(⌘) + S          プロジェクトを保存\n"
             "Ctrl(⌘) + Shift + S  名前を付けて保存\n"
             "Ctrl(⌘) + E          書き出し\n"
-            "Esc            書き出しを中止"))
+            "Esc            カッターモードを終了 / 書き出しを中止"))
 
     def show_about(self) -> None:
         messagebox.showinfo(APP_NAME, (
@@ -3484,6 +3895,7 @@ class SplitApp(_RootWindow):
             "name_template": self.name_template_var.get().strip()
                              or DEFAULT_NAME_TEMPLATE,
             "merge_clips": bool(self.merge_var.get()),
+            "export_scope": self.export_scope_var.get(),
             "notify_export": bool(self.notify_var.get()),
             "loop": bool(self.loop_var.get()),
             "clip_sort": self.clip_sort_var.get(),

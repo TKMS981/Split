@@ -3,14 +3,23 @@
 通常は OpenCV (cv2) でデコードする。cv2 が開けないコンテナ/コーデック
 (環境によっては mkv や webm) の場合は、ffmpeg の rawvideo 出力を読む
 フォールバックに自動で切り替える。
+
+macOS では、連続再生だけを VideoToolbox (GPU) で復号・縮小する ffmpeg に
+任せる (HybridVideoSource)。一時停止中のシークやコマ送りは従来の
+デコーダーのまま (OpenCV のシークは約 22ms、ffmpeg は起動込みで約 200ms)。
+1080p30 の再生でデコードの CPU 使用率が約 41% から約 7% へ下がる。
 """
 
 from __future__ import annotations
 
+import logging
 import os
+import queue
 import subprocess
+import sys
 import threading
-from typing import Optional, Tuple
+import time
+from typing import List, Optional, Tuple
 
 import numpy as np
 
@@ -23,6 +32,8 @@ from .config import (PREVIEW_HANG_TIMEOUT, PROXY_MAX_HEIGHT, PROXY_MAX_WIDTH,
 from .ffmpeg_tools import VideoInfo
 
 Frame = Tuple[float, "np.ndarray"]  # (再生位置[秒], RGB フレーム)
+
+_log = logging.getLogger("split.video")
 
 
 class VideoOpenError(RuntimeError):
@@ -53,6 +64,8 @@ class BaseVideoSource:
         self._lock = threading.RLock()
         # 直前の read() が「デコーダーが応答しない」ために失敗したか (再生エンジンが見る)
         self.stalled = False
+        # 連続再生中か (再生エンジンが set_streaming で知らせる)
+        self.streaming = False
 
     @property
     def position(self) -> float:
@@ -62,9 +75,27 @@ class BaseVideoSource:
     def frame_duration(self) -> float:
         return 1.0 / self.fps if self.fps > 0 else 1.0 / 30.0
 
+    @property
+    def inner(self) -> "BaseVideoSource":
+        """包んでいる本体 (HybridVideoSource 以外は自分自身)。"""
+        return self
+
     def update_proxy_size(self, display_width: int) -> bool:
         """プロキシ解像度の更新 (プロキシを使わないソースでは何もしない)。"""
         return False
+
+    def set_display_box(self, width: int, height: int) -> None:
+        """プレビュー領域の大きさ (GPU で縮小するソースが使う)。"""
+
+    def set_streaming(self, streaming: bool) -> None:
+        """連続再生の開始 / 終了を知らせる (再生エンジンのデコードスレッドから)。"""
+        self.streaming = bool(streaming)
+
+    def suspend(self) -> None:
+        """しばらく読まないので、抱えている外部プロセスなどを手放す。
+
+        次の seek() で元に戻る。OpenCV は外部プロセスを持たないので何もしない。
+        """
 
     def seek(self, seconds: float) -> None:
         raise NotImplementedError
@@ -164,10 +195,13 @@ class CvVideoSource(BaseVideoSource):
 
     def read(self) -> Optional[Frame]:
         with self._lock:
-            pos = float(self._cap.get(self._cv2.CAP_PROP_POS_MSEC) or 0.0) / 1000.0
             ok, frame = self._cap.read()
             if not ok or frame is None:
                 return None
+            # 位置は読んだ「後」に問い合わせる。読む前の値はシーク直後だけ
+            # 1 コマ前を指していて、シーク後の 1 枚目が 1 コマ早い位置として
+            # 扱われていた (シーク 466.7ms → 433.3ms と報告。実測)
+            pos = float(self._cap.get(self._cv2.CAP_PROP_POS_MSEC) or 0.0) / 1000.0
             if pos <= 0.0:
                 index = float(self._cap.get(self._cv2.CAP_PROP_POS_FRAMES) or 0.0)
                 pos = max(0.0, (index - 1) / self.fps)
@@ -297,6 +331,11 @@ class FFmpegVideoSource(BaseVideoSource):
             self._position = max(0.0, min(seconds, max(0.0, self.duration)))
             self._kill()  # 次の read() で開き直す
 
+    def suspend(self) -> None:
+        # 読まれないまま書き込みで止まっている ffmpeg を残さない
+        with self._lock:
+            self._kill()
+
     def read(self) -> Optional[Frame]:
         with self._lock:
             pending, self._pending_size = self._pending_size, None
@@ -371,6 +410,446 @@ class ProxyFileSource(FFmpegVideoSource):
 
     def update_proxy_size(self, display_width: int) -> bool:
         return False      # 大きさはファイルで決まっている
+
+
+# ---------------------------------------------------------------------------
+# GPU で復号・縮小する再生専用ストリーム (macOS / VideoToolbox)
+# ---------------------------------------------------------------------------
+# VideoToolbox が復号できるコーデック。これ以外 (MPEG-4 Part 2 など) は
+# ffmpeg がすぐエラーで終わるので、最初から使わない。
+GPU_CODECS = ("h264", "hevc", "prores")
+# 再生開始から GPU の 1 枚目が届くまでの見込み (実測 170ms 前後)。
+# この先の位置から ffmpeg を起動し、届くまでは従来のデコーダーで繋ぐ。
+GPU_LEAD_DEFAULT = 0.40
+GPU_LEAD_RANGE = (0.25, 1.50)
+GPU_MAX_RESTARTS = 3        # 追いつけない / 失敗が続いたら、その動画では使わない
+
+_gpu_support: List[Optional[bool]] = [None]
+
+
+def gpu_stream_supported() -> bool:
+    """GPU 再生ストリームを使えるか (結果は覚えておく)。
+
+    macOS で、ffmpeg が VideoToolbox と scale_vt / hwdownload を持ち、
+    NV12 → RGB の変換に使う OpenCV があるとき。SPLIT_GPU_PREVIEW=off で無効。
+    """
+    if _gpu_support[0] is None:
+        _gpu_support[0] = _detect_gpu_stream()
+    return bool(_gpu_support[0])
+
+
+def _detect_gpu_stream() -> bool:
+    if sys.platform != "darwin":
+        return False
+    if os.environ.get("SPLIT_GPU_PREVIEW", "").strip().lower() in ("0", "off", "false", "no"):
+        return False
+    try:
+        import cv2  # noqa: F401  (NV12 → RGB の変換に使う)
+    except Exception:
+        return False
+    if ffmpeg_tools.available_hwaccel() != "videotoolbox":
+        return False
+    ffmpeg = ffmpeg_tools.find_ffmpeg()
+    if not ffmpeg:
+        return False
+    found = {"scale_vt", "hwdownload"} <= ffmpeg_tools.listed_filters(ffmpeg)
+    if not found:
+        _log.info("ffmpeg に scale_vt が無いため、GPU 再生ストリームは使いません")
+    return found
+
+
+def gpu_stream_size(native: Tuple[int, int], box: Tuple[int, int]) -> Tuple[int, int]:
+    """GPU で縮小する大きさ。プレビュー枠に収まる最大で、拡大はしない (偶数)。"""
+    native_w, native_h = native
+    box_w, box_h = box
+    if native_w <= 0 or native_h <= 0:
+        return (0, 0)
+    scale = min(1.0, box_w / float(native_w) if box_w > 0 else 1.0,
+                box_h / float(native_h) if box_h > 0 else 1.0)
+    width = max(16, int(native_w * scale) // 2 * 2)
+    height = max(16, int(native_h * scale) // 2 * 2)
+    return width, height
+
+
+class GpuStream:
+    """VideoToolbox で復号し、GPU (scale_vt) で縮小した NV12 を読む ffmpeg。
+
+    読み取りは専用スレッドで行い、RGB にしたフレームを数枚だけ先読みして
+    おく。macOS のパイプは 64KB しか溜められず、1 枚 (808x456 の NV12 で
+    約 550KB) を先に書いておけないため、読む側が待たずに「もう届いているか」
+    を確かめるにはこうするしかない (起動中は従来のデコーダーで繋ぐため)。
+    NV12 → RGB は OpenCV で行う (808x456 で約 0.07ms)。ffmpeg 側で RGB に
+    させると swscale が 1 フレーム数 ms を使う。
+    """
+
+    QUEUE_FRAMES = 3
+
+    def __init__(self, ffmpeg: str, path: str, start: float,
+                 size: Tuple[int, int], fps: float) -> None:
+        import cv2
+
+        self._cv2 = cv2
+        self.start = max(0.0, start)
+        self.width, self.height = size
+        self.fps = fps if fps > 0 else 30.0
+        self.ended = False           # ffmpeg の出力が終わった (または失敗した)
+        self.spawned_at = time.perf_counter()
+        self.first_ready_after: Optional[float] = None
+        self._frame_bytes = self.width * self.height * 3 // 2
+        self._queue: "queue.Queue[Frame]" = queue.Queue(maxsize=self.QUEUE_FRAMES)
+        self._head: Optional[Frame] = None
+        self._stop = threading.Event()
+        cmd = [ffmpeg, "-hide_banner", "-loglevel", "error", "-nostdin",
+               "-hwaccel", "videotoolbox", "-hwaccel_output_format", "videotoolbox_vld",
+               "-ss", "{:.3f}".format(self.start)]
+        cmd += ffmpeg_tools.input_args(path) + ["-i", path]
+        cmd += ["-vf", "scale_vt=w={}:h={},hwdownload,format=nv12".format(
+            self.width, self.height),
+            "-an", "-sn", "-dn", "-f", "rawvideo", "-pix_fmt", "nv12", "pipe:1"]
+        # bufsize=0: Python 側でバッファさせず、記述子から直接読む
+        self._proc = ffmpeg_tools.popen_hidden(
+            cmd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, bufsize=0)
+        self._thread = threading.Thread(target=self._reader, name="split-gpu-reader",
+                                        daemon=True)
+        self._thread.start()
+
+    def _reader(self) -> None:
+        stream = self._proc.stdout
+        index = 0
+        try:
+            while not self._stop.is_set():
+                buffer = bytearray(self._frame_bytes)
+                view = memoryview(buffer)
+                filled = 0
+                while filled < self._frame_bytes:
+                    got = stream.readinto(view[filled:])
+                    if not got:
+                        return
+                    filled += got
+                nv12 = np.frombuffer(buffer, dtype=np.uint8).reshape(
+                    self.height * 3 // 2, self.width)
+                rgb = self._cv2.cvtColor(nv12, self._cv2.COLOR_YUV2RGB_NV12)
+                item = (self.start + index / self.fps, rgb)
+                index += 1
+                if self.first_ready_after is None:
+                    self.first_ready_after = time.perf_counter() - self.spawned_at
+                while not self._stop.is_set():
+                    try:
+                        self._queue.put(item, timeout=0.2)
+                        break
+                    except queue.Full:
+                        continue
+        except (OSError, ValueError, AttributeError):
+            pass
+        finally:
+            self.ended = True
+
+    @property
+    def exhausted(self) -> bool:
+        """もう 1 枚も出てこない。"""
+        return self.ended and self._head is None and self._queue.empty()
+
+    @property
+    def next_position(self) -> float:
+        """ready() で確かめた先頭のフレームの位置。"""
+        return self._head[0] if self._head is not None else self.start
+
+    def ready(self, timeout: float = 0.0) -> bool:
+        """1 枚届いているか。timeout 秒まで待つ (0 なら待たない)。"""
+        if self._head is not None:
+            return True
+        deadline = time.monotonic() + max(0.0, timeout)
+        while True:
+            remaining = deadline - time.monotonic()
+            try:
+                if remaining <= 0:
+                    self._head = self._queue.get_nowait()
+                else:
+                    self._head = self._queue.get(timeout=min(0.1, remaining))
+                return True
+            except queue.Empty:
+                if self.ended and self._queue.empty():
+                    return False
+                if remaining <= 0:
+                    return False
+
+    def skip(self) -> None:
+        """先頭の 1 枚を捨てる (もう過ぎた位置のもの)。"""
+        self._head = None
+
+    def take(self) -> Frame:
+        """先頭の 1 枚を返す (ready() が True のときだけ呼ぶ)。"""
+        frame, self._head = self._head, None
+        return frame
+
+    def close(self) -> None:
+        self._stop.set()
+        proc, self._proc = self._proc, None
+        if proc is not None:
+            try:
+                proc.kill()
+            except OSError:
+                pass
+        if self._thread is not threading.current_thread():
+            self._thread.join(timeout=1.0)
+        if proc is not None:
+            try:
+                proc.stdout.close()
+            except OSError:
+                pass
+            try:
+                proc.wait(timeout=2)
+            except (subprocess.TimeoutExpired, OSError):
+                pass
+        self._head = None
+
+
+class HybridVideoSource(BaseVideoSource):
+    """シークは従来のデコーダー、連続再生は GPU ストリームで読む。
+
+    * 一時停止中のシーク・コマ送り …… 包んでいるデコーダー (base) が答える。
+      OpenCV なら 20ms 台で 1 枚目が出るので、スクラブの手応えは変わらない。
+    * 連続再生 …… 少し先 (lead 秒) の位置から GPU ストリームを起動し、
+      その 1 枚目が届くまでは base で繋ぐ。届いたら GPU に切り替え、
+      base は手放す (ffmpeg なら止める)。継ぎ目でコマが飛んだり戻ったりしない。
+    * GPU ストリームが動かない (非対応の素材・途中で終わった) ときは、
+      その動画では使うのをやめて base だけで続ける。
+    """
+
+    def __init__(self, base: BaseVideoSource, ffmpeg: str,
+                 display_box: Tuple[int, int] = (960, 540)) -> None:
+        super().__init__(base.path)
+        self._base = base
+        self._ffmpeg = ffmpeg
+        self._display_box = display_box
+        self._stream: Optional[GpuStream] = None
+        self._on_stream = False      # いま GPU のフレームを返しているか
+        self._base_stale = False     # GPU に切り替えた後で base の位置が古いか
+        self._fresh = True           # シーク直後 (まず base で 1 枚返す)
+        self._disabled = ""          # 使うのをやめた理由 (空なら使う)
+        self._restarts = 0
+        self.lead = GPU_LEAD_DEFAULT
+        self.color_order = base.color_order
+        self.gpu_frames = 0          # GPU から返した枚数 (計測用)
+        self._sync_from_base()
+        self._position = base.position
+
+    # --- 状態 ---------------------------------------------------------
+    @property
+    def inner(self) -> BaseVideoSource:
+        return self._base
+
+    @property
+    def gpu_active(self) -> bool:
+        return self._on_stream
+
+    @property
+    def gpu_disabled_reason(self) -> str:
+        return self._disabled
+
+    def _sync_from_base(self) -> None:
+        base = self._base
+        self.width, self.height = base.width, base.height
+        self.native_width = base.native_width or base.width
+        self.native_height = base.native_height or base.height
+        self.proxy, self.fps, self.duration = base.proxy, base.fps, base.duration
+
+    def update_proxy_size(self, display_width: int) -> bool:
+        changed = self._base.update_proxy_size(display_width)
+        self._sync_from_base()
+        return changed
+
+    def set_display_box(self, width: int, height: int) -> None:
+        # 再生中のストリームはそのまま。次に起動するときからこの大きさで縮小する
+        if width > 0 and height > 0:
+            self._display_box = (width, height)
+
+    def set_streaming(self, streaming: bool) -> None:
+        streaming = bool(streaming)
+        if streaming == self.streaming:
+            return
+        with self._lock:
+            self.streaming = streaming
+            if not streaming:
+                self._leave_stream()
+
+    # --- 操作 ---------------------------------------------------------
+    def seek(self, seconds: float) -> None:
+        with self._lock:
+            self._stop_stream()
+            self._on_stream = False
+            self._base_stale = False
+            self._fresh = True
+            self._base.seek(seconds)
+            self._position = self._base.position
+
+    def read(self) -> Optional[Frame]:
+        with self._lock:
+            self.stalled = False
+            if not self.streaming or self._disabled or self._fresh:
+                self._fresh = False
+                if not self.streaming:
+                    self._leave_stream()
+                return self._read_base()
+            return self._read_streaming()
+
+    def interrupt(self) -> None:
+        stream = self._stream
+        if stream is not None:
+            stream.close()
+        self._base.interrupt()
+
+    def close(self) -> None:
+        self.interrupt()
+        if self._lock.acquire(timeout=5.0):
+            try:
+                self._stop_stream()
+            finally:
+                self._lock.release()
+        self._base.close()
+
+    # --- 内部 ---------------------------------------------------------
+    def _read_base(self) -> Optional[Frame]:
+        base = self._base
+        resynced = False
+        if self._base_stale:
+            # GPU に任せていた間 base は止まっている。次のコマから読み直す
+            base.seek(self._position + self.frame_duration)
+            self._base_stale = False
+            resynced = True
+        frame = base.read()
+        if resynced:
+            # 読み直しで、もう返したコマが戻ってきたら飛ばす (数コマまで)
+            for _ in range(3):
+                if frame is None or frame[0] > self._position + self.frame_duration / 2:
+                    break
+                frame = base.read()
+        self.stalled = base.stalled
+        self.color_order = base.color_order
+        self._sync_from_base()
+        if frame is not None:
+            self._position = frame[0]
+        return frame
+
+    def _read_streaming(self) -> Optional[Frame]:
+        if self._on_stream:
+            return self._read_from_stream()
+        frame_duration = self.frame_duration
+        expected = self._position + frame_duration       # 次に返すべきコマの位置
+        stream = self._stream
+        if stream is None:
+            self._start_stream(expected + self.lead)
+            stream = self._stream
+        if stream is not None:
+            # 届いている GPU のフレームのうち、もう過ぎたものは捨てる
+            while stream.ready(0.0):
+                position = stream.next_position
+                if position < expected - frame_duration / 2:
+                    stream.skip()
+                    continue
+                if position <= expected + frame_duration / 2:
+                    return self._switch_to_stream(stream)
+                break
+            if stream.exhausted:
+                self._stream_failed("GPU ストリームが 1 枚も出さずに終わりました")
+            elif expected - stream.start > 1.0 + self.lead:
+                # 起動が遅すぎて base に追い越された。先を狙い直す
+                self._restart_later("GPU ストリームが追いつきませんでした")
+        return self._read_base()
+
+    def _switch_to_stream(self, stream: GpuStream) -> Frame:
+        self._on_stream = True
+        self._restarts = 0
+        if stream.first_ready_after is not None:
+            # 実測した起動時間に合わせて、次回はその 1.5 倍先から起動する
+            low, high = GPU_LEAD_RANGE
+            self.lead = max(low, min(high, stream.first_ready_after * 1.5 + 0.05))
+        # base は当分読まないので手放す (ffmpeg なら止める)
+        self._base.suspend()
+        self._base_stale = True
+        return self._take(stream)
+
+    def _read_from_stream(self) -> Optional[Frame]:
+        stream = self._stream
+        if stream is None:
+            self._on_stream = False
+            return self._read_base()
+        if not stream.ready(PREVIEW_HANG_TIMEOUT):
+            if stream.exhausted:
+                if self._position < self.duration - 2 * self.frame_duration:
+                    # 終端の手前で止まった: GPU をあきらめて base で続ける
+                    self._stream_failed("GPU ストリームが途中で終わりました")
+                    return self._read_base()
+                return None                      # 終端
+            self.stalled = True                  # 応答なし
+            self._leave_stream()
+            return None
+        return self._take(stream)
+
+    def _take(self, stream: GpuStream) -> Frame:
+        frame = stream.take()
+        self._position = frame[0]
+        self.color_order = "rgb"
+        self.gpu_frames += 1
+        return frame
+
+    def _start_stream(self, start: float) -> None:
+        self._stop_stream()
+        if start >= self.duration - 0.5:
+            return                               # 終端間際は起動の手間に見合わない
+        size = gpu_stream_size((self.native_width, self.native_height),
+                               self._display_box)
+        if size[0] <= 0:
+            return
+        try:
+            self._stream = GpuStream(self._ffmpeg, self.path, start, size, self.fps)
+        except Exception as exc:
+            self._disable("GPU ストリームを起動できませんでした: {}".format(exc))
+
+    def _stop_stream(self) -> None:
+        stream, self._stream = self._stream, None
+        if stream is not None:
+            stream.close()
+
+    def _leave_stream(self) -> None:
+        """GPU をやめて base に戻る (一時停止・失敗時)。"""
+        was_on = self._on_stream
+        self._stop_stream()
+        self._on_stream = False
+        if was_on:
+            self._base_stale = True
+
+    def _restart_later(self, reason: str) -> None:
+        self._stop_stream()
+        self._restarts += 1
+        self.lead = min(GPU_LEAD_RANGE[1], self.lead * 2)
+        if self._restarts >= GPU_MAX_RESTARTS:
+            self._disable(reason)
+
+    def _stream_failed(self, reason: str) -> None:
+        self._leave_stream()
+        self._restarts += 1
+        if self._restarts >= GPU_MAX_RESTARTS or not self.gpu_frames:
+            self._disable(reason)
+
+    def _disable(self, reason: str) -> None:
+        if not self._disabled:
+            _log.info("%s。この動画は従来のデコードで再生します: %s", reason, self.path)
+        self._disabled = reason
+        self._leave_stream()
+
+
+def with_gpu_playback(source: BaseVideoSource, info: Optional[VideoInfo],
+                      display_box: Tuple[int, int] = (960, 540),
+                      codec: str = "") -> BaseVideoSource:
+    """使える環境なら、連続再生を GPU ストリームに任せるソースで包む。"""
+    codec = (codec or (info.video_codec if info is not None else "") or "").lower()
+    if codec not in GPU_CODECS or not gpu_stream_supported():
+        return source
+    ffmpeg = ffmpeg_tools.find_ffmpeg()
+    if not ffmpeg:
+        return source
+    return HybridVideoSource(source, ffmpeg, display_box)
 
 
 def proxy_target_width(display_width: int) -> int:
