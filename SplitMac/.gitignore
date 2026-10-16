@@ -1,0 +1,11 @@
+.build/
+.swiftpm/
+/dist/
+*.xcodeproj
+xcuserdata/
+.build-app/
+.build-release/
+.build-asan/
+.build-tsan/
+.build-test-asan/
+.build-test-tsan/

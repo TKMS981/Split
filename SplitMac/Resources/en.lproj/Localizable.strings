@@ -1,0 +1,453 @@
+/*
+  Split — English
+  キーは日本語の原文（ソースコードに書いてある文字列）。書式（%@ %lld %.1f など）の数と型はキーと揃える。
+  語順を変えるときは %1$@ のような位置指定を使う。
+  検査: SplitAppTests/LocalizationTests（キーの網羅・書式の一致）。
+*/
+
+/* MARK: - メニュー */
+"再生" = "Playback";
+"タイムライン" = "Timeline";
+"動画を開く…" = "Open Video…";
+"フォルダを開く（連続タイムライン）…" = "Open Folder (Continuous Timeline)…";
+"プロジェクトを保存" = "Save Project";
+"プロジェクトを別名で保存…" = "Save Project As…";
+"書き出し" = "Export";
+"書き出しを中止" = "Stop Export";
+"取り消す" = "Undo";
+"取り消す: %@" = "Undo %@";
+"やり直す" = "Redo";
+"やり直す: %@" = "Redo %@";
+"再生  (Space)" = "Play  (Space)";
+"一時停止  (Space)" = "Pause  (Space)";
+"1 フレーム戻る  (←)" = "Back One Frame  (←)";
+"1 フレーム進む  (→)" = "Forward One Frame  (→)";
+"5 秒戻る  (⇧←)" = "Back 5 Seconds  (⇧←)";
+"5 秒進む  (⇧→)" = "Forward 5 Seconds  (⇧→)";
+"In 点をセット  (I)" = "Set In Point  (I)";
+"Out 点をセット  (O)" = "Set Out Point  (O)";
+"In/Out を解除" = "Clear In/Out";
+"クリップに追加  (A)" = "Add as Clip  (A)";
+"ループ再生  (L)" = "Loop Playback  (L)";
+"In の 2 秒前から確認" = "Review from 2 Seconds Before In";
+"Out の前後を確認" = "Review Around Out";
+"ミュート  (M)" = "Mute  (M)";
+"カッターモード  (C)" = "Cutter Mode  (C)";
+"再生ヘッドの位置でカット" = "Cut at Playhead";
+"キーフレームに吸着" = "Snap to Keyframes";
+"拡大" = "Zoom In";
+"縮小" = "Zoom Out";
+"全体を表示" = "Zoom to Fit";
+"前のシーンへ  ([)" = "Previous Scene  ([)";
+"次のシーンへ  (])" = "Next Scene  (])";
+"今のシーンをクリップに追加  (⇧S)" = "Add Current Scene as Clip  (⇧S)";
+"全シーンをクリップに追加" = "Add All Scenes as Clips";
+"シーンの切り替わりを自動検出" = "Detect Scene Changes Automatically";
+"シーン検出をやり直す" = "Detect Scenes Again";
+"音声波形を表示" = "Show Audio Waveform";
+"4K などでプロキシを使う" = "Use Proxies for 4K and Large Videos";
+"書き出し設定（インスペクタ）" = "Export Settings (Inspector)";
+
+/* MARK: - ツールバー・メイン画面 */
+"開く" = "Open";
+"動画を開く (⌘O)" = "Open a video (⌘O)";
+"モード" = "Mode";
+"単一" = "Single";
+"複数一括" = "Batch";
+"単一: In〜Out の 1 箇所 / 複数一括: クリップ一覧をまとめて書き出す" = "Single: export one In–Out range. Batch: export all clips in the list.";
+"カッター" = "Cutter";
+"カッターモード (C)。タイムラインをクリックした位置で分割します" = "Cutter mode (C). Click the timeline to split at that point.";
+"KF 吸着" = "Snap to Keyframes";
+"In/Out とカット位置をキーフレームへ吸着（無劣化カットのズレを防ぐ）" = "Snap In/Out points and cuts to keyframes (keeps lossless cuts exact)";
+"インスペクタ" = "Inspector";
+"書き出し設定（インスペクタ）を表示 / 非表示 (⌥⌘I)" = "Show or hide export settings (⌥⌘I)";
+"書き出し (⌘E)" = "Export (⌘E)";
+"編集済み" = "Edited";
+"GIF が長くなります" = "This GIF Will Be Large";
+"書き出す" = "Export";
+"キャンセル" = "Cancel";
+"30 秒を超えるクリップを GIF にすると、ファイルが非常に大きくなります。" = "Clips longer than 30 seconds produce very large GIF files.";
+
+/* MARK: - プレビュー */
+"プレビュー" = "Preview";
+"読み込み中…" = "Loading…";
+"動画を開く" = "Open a Video";
+"ここへ動画またはフォルダをドロップするか、⌘O で開きます。" = "Drop a video or folder here, or press ⌘O.";
+"フォルダを開く…" = "Open Folder…";
+"ドラッグして切り抜く範囲を指定します（Esc で終了）" = "Drag to set the crop area (press Esc when done)";
+
+/* MARK: - 再生コントロール */
+"5 秒戻る (⇧←)" = "Back 5 seconds (⇧←)";
+"5 秒戻る" = "Back 5 Seconds";
+"1 フレーム戻る (←)" = "Back one frame (←)";
+"1 フレーム戻る" = "Back One Frame";
+"再生 / 一時停止 (Space)" = "Play / Pause (Space)";
+"再生開始" = "Play";
+"一時停止" = "Pause";
+"1 フレーム進む (→)" = "Forward one frame (→)";
+"1 フレーム進む" = "Forward One Frame";
+"5 秒進む (⇧→)" = "Forward 5 seconds (⇧→)";
+"5 秒進む" = "Forward 5 Seconds";
+"In-Out のループ再生 (L)" = "Loop between In and Out (L)";
+"ループ再生" = "Loop";
+"カット位置の前後を確認再生" = "Review around the cut points";
+"確認再生" = "Review Playback";
+"ミュート (M)" = "Mute (M)";
+"ミュート" = "Mute";
+"音量" = "Volume";
+"In 点をセット (I)" = "Set In point (I)";
+"Out 点をセット (O)" = "Set Out point (O)";
+"In〜Out の長さ" = "In–Out duration";
+"In〜Out をクリップに追加 (A)" = "Add In–Out as a clip (A)";
+"クリップに追加" = "Add Clip";
+
+/* MARK: - ステータスバー */
+"中止" = "Stop";
+"プロキシ" = "Proxy";
+"シーン" = "Scenes";
+"波形" = "Waveform";
+"プロキシ表示" = "Proxy";
+"プレビューは軽量なプロキシで表示しています。解析・In/Out・書き出しは元の動画を使います。" = "The preview is showing a lightweight proxy. Analysis, In/Out points, and export use the original video.";
+
+/* MARK: - タイムライン */
+"動画が読み込まれていません" = "No video loaded";
+"ここへ移動" = "Move Playhead Here";
+"ここでカット" = "Cut Here";
+"In 点をここに" = "Set In Point Here";
+"Out 点をここに" = "Set Out Point Here";
+"このシーンを In/Out に設定" = "Set In/Out to This Scene";
+"このシーンをクリップに追加" = "Add This Scene as a Clip";
+"書き出しの対象から外す" = "Exclude from Export";
+"書き出しの対象にする" = "Include in Export";
+"クリップを削除" = "Delete Clip";
+"ここでは切れません" = "Can't cut here";
+
+/* MARK: - フォルダ読み込み */
+"フォルダを連続タイムラインとして読み込む" = "Open Folder as a Continuous Timeline";
+"並び順" = "Order";
+"名前順" = "Name";
+"日時順" = "Date";
+"ドラッグで並べ替え、チェックを外すと除外します。解像度やコーデックが異なるファイルも連続再生できます（無劣化の結合は形式が揃っている必要があります）。" = "Drag to reorder and uncheck files to exclude them. Files with different resolutions or codecs still play back continuously (lossless merging requires matching formats).";
+"連続タイムラインとして読み込む" = "Open as Continuous Timeline";
+
+/* MARK: - クリップ一覧 */
+"クリップ" = "Clips";
+"%1$lld / %2$lld 件 · %3$@" = "%1$lld of %2$lld · %3$@";
+"すべてチェック" = "Check All";
+"すべてチェックを外す" = "Uncheck All";
+"並べ替えの基準" = "Sort By";
+"時間順" = "Time";
+"追加順" = "Order Added";
+"一括リネーム…" = "Rename All…";
+"すべて消去" = "Remove All Clips";
+"クリップの操作" = "Clip Actions";
+"メモを編集…" = "Edit Note…";
+"この範囲を In/Out に" = "Set In/Out to This Range";
+"削除" = "Delete";
+"クリップはまだありません" = "No Clips Yet";
+"In/Out を決めて A キー、またはカッター（C）でタイムラインをクリック" = "Set In/Out and press A, or turn on the cutter (C) and click the timeline.";
+"書き出しの対象に含める" = "Include in export";
+"%lld 番を書き出す" = "Export clip %lld";
+"自動命名" = "Automatic name";
+"一括リネーム" = "Rename All";
+"ファイル名" = "File Name";
+"空欄にすると自動命名に戻ります。使える変数: %@" = "Leave empty to use automatic names. Variables: %@";
+"適用" = "Apply";
+"メモ / ラベル" = "Note / Label";
+"例: ここ危ない / 景色良い" = "e.g. Shaky part / Nice view";
+"保存" = "Save";
+
+/* MARK: - インスペクタ */
+"対象" = "Scope";
+"書き出す範囲" = "Clips";
+"チェックしたクリップ" = "Checked clips";
+"選択中のクリップのみ" = "Selected clip only";
+"現在の In/Out 範囲" = "Current In/Out range";
+"1 本に結合" = "Merge into One File";
+"単一モード: 現在の In〜Out を 1 本書き出します" = "Single mode exports the current In–Out range as one file.";
+"形式" = "Format";
+"音声" = "Audio";
+"映像＋音声（標準）" = "Video + Audio (Standard)";
+"映像のみ（無音）" = "Video Only (No Audio)";
+"音声のみ（MP3）" = "Audio Only (MP3)";
+"音声のみ（AAC）" = "Audio Only (AAC)";
+"音声のみ（WAV）" = "Audio Only (WAV)";
+"画質" = "Resolution";
+"元の解像度" = "Original";
+"GIF アニメ" = "Animated GIF";
+"コンテナ" = "Container";
+"元と同じ" = "Same as Source";
+"無劣化カット" = "Lossless Cut";
+"高速無劣化カット" = "Fast Lossless Cut";
+"再エンコードせずに切り出します（ストリームコピー）" = "Cuts without re-encoding (stream copy)";
+"開始がキーフレーム外のとき" = "When the start isn't on a keyframe";
+"キーフレームに丸めて無劣化" = "Round to keyframe (lossless)";
+"正確さ優先（必要なら再エンコード）" = "Frame-accurate (re-encode if needed)";
+"%@のため再エンコードになります" = "Requires re-encoding: %@";
+"再エンコード" = "Re-encode";
+"コーデック" = "Codec";
+"エンコーダー" = "Encoder";
+"自動（ハードウェア）" = "Automatic (Hardware)";
+"ソフトウェア" = "Software";
+"クロップ" = "Crop";
+"範囲を指定" = "Set Area";
+"解除" = "Clear";
+"保存先" = "Destination";
+"フォルダ" = "Folder";
+"元の動画と同じフォルダ" = "Same folder as the source";
+"変更…" = "Change…";
+"変数…" = "Variables…";
+"同名のファイルを上書きする" = "Overwrite Existing Files";
+"書き出し方式の見通し" = "Planned Export Method";
+"ほか %lld 件" = "%lld more";
+"書き出し（%lld 件）" = "Export (%lld)";
+
+/* MARK: - ファイル名の変数 */
+"ファイル名に使える変数" = "File Name Variables";
+"元動画のファイル名 (拡張子なし)" = "Source file name (without extension)";
+"1 から始まる連番 ({index:02d} で 0 埋め)" = "Sequence number from 1 ({index:02d} pads with zeros)";
+"In 点のタイムコード" = "In point timecode";
+"Out 点のタイムコード" = "Out point timecode";
+"クリップの長さ" = "Clip duration";
+"リストで付けた出力名 (未設定なら空)" = "Name set in the clip list (empty if not set)";
+"クリップのメモ/ラベル (未設定なら空)" = "Clip note/label (empty if not set)";
+"景色良い" = "nice-view";
+"書き出した日付" = "Export date";
+"書き出した時刻" = "Export time";
+"出力例: %@" = "Example: %@";
+"{index:02d} のように桁数を指定できます。個別に名前を付けたクリップはその名前が優先されます。" = "Set the number of digits like {index:02d}. Clips you've named individually keep their own names.";
+"ファイル名が空になります。" = "The file name would be empty.";
+"使用できない変数 {%@} が含まれています。" = "Unknown variable {%@}.";
+"書式の指定が不正です (例: {index:02d})。" = "Invalid format (example: {index:02d}).";
+
+/* MARK: - 書き出し結果 */
+"書き出しが完了しました" = "Export Complete";
+"書き出しに失敗しました" = "Export Failed";
+"書き出しに失敗した項目があります" = "Some Exports Failed";
+"%1$lld 件成功 · %2$lld 件失敗 · %3$.1f 秒" = "Succeeded: %1$lld · Failed: %2$lld · %3$.1f s";
+"Finder で表示" = "Show in Finder";
+"共有…" = "Share…";
+"AirDrop・メール・メッセージなど、macOS の共有で送ります" = "Send with AirDrop, Mail, Messages, and more";
+"ログを保存…" = "Save Log…";
+"完了" = "Done";
+"%lld 件" = "Exported: %lld";
+
+/* MARK: - 書き出し方式・理由 */
+"無劣化（フレーム一致）" = "Lossless (frame-exact)";
+"無劣化（開始をキーフレームへ −%.3f 秒丸め）" = "Lossless (start rounded −%.3f s to a keyframe)";
+"再エンコード（%@）" = "Re-encode (%@)";
+"無劣化カットが OFF" = "lossless cut is off";
+"コンテナ非互換" = "incompatible container";
+"キーフレーム情報なし" = "no keyframe information";
+"開始がキーフレーム外" = "start isn't on a keyframe";
+"WAV への変換" = "WAV conversion";
+"音声の変換" = "audio conversion";
+"GIF への変換" = "GIF conversion";
+"解像度の変更" = "resolution change";
+"%@ で音声を抽出" = "Extract audio as %@";
+"無劣化コピー" = "Lossless copy";
+"音声なし" = "no audio";
+"入力がありません" = "no input";
+"WebM は VP9 へ変換" = "WebM requires VP9";
+"形式の異なるファイルの結合" = "merging files with different formats";
+"%@ は MP4 に入れられません" = "%@ can't be stored in MP4";
+"音声 %@ は MP4 に入れられません" = "Audio %@ can't be stored in MP4";
+"無劣化コピーに失敗したため" = "lossless copy failed";
+"%@ VideoToolbox (ハードウェア)" = "%@ VideoToolbox (hardware)";
+"%@ (ソフトウェア)" = "%@ (software)";
+"%@ (ソフトウェア、ハードウェア失敗のため)" = "%@ (software; hardware encoding failed)";
+"HEVC Main10（HDR を保持）" = "HEVC Main10 (HDR preserved)";
+
+/* MARK: - 書き出しの進行・エラー */
+"書き出し中…" = "Exporting…";
+"書き出し中 (%1$lld/%2$lld): %3$@ — %4$@" = "Exporting (%1$lld/%2$lld): %3$@ — %4$@";
+"書き出しを中止しています…" = "Stopping export…";
+"書き出しを中止しました。" = "Export stopped.";
+"書き出しが完了しました（%lld 件、%.1f 秒）。" = "Export complete (files: %lld, %.1f s).";
+"%lld 件の書き出しに失敗しました。" = "Exports failed: %lld.";
+"ハードウェアエンコードに失敗したためソフトウェアに切り替えました: %@" = "Hardware encoding failed; switched to software: %@";
+"無劣化コピーに失敗したため再エンコードしました: %@" = "Lossless copy failed; re-encoded instead: %@";
+"書き出し中です" = "Export in Progress";
+"終了すると書き出しを中止します。" = "Quitting will stop the export.";
+"中止して終了" = "Stop and Quit";
+"中止しました" = "Cancelled";
+"書き出せるトラックがありません" = "No tracks to export";
+"ファイルが作られませんでした" = "No file was created";
+"保存先のフォルダに書き込めません（アクセス権を確認してください）: %@" = "Can't write to the destination folder (check its permissions): %@";
+"無劣化コピーを開始できません" = "Couldn't start the lossless copy";
+"映像を読めません" = "Couldn't read the video";
+"この設定では映像を書き出せません" = "Video can't be written with these settings";
+"読み込みを開始できません" = "Couldn't start reading";
+"書き込みを開始できません" = "Couldn't start writing";
+"書き込みに失敗しました" = "Writing failed";
+"書き込みを完了できません" = "Couldn't finish writing";
+"音声トラックがありません" = "No audio track";
+"GIF を作れません" = "Couldn't create the GIF";
+"GIF を書き出せませんでした" = "Couldn't write the GIF";
+"Split: 書き出し中" = "Split: exporting";
+"ファイル名テンプレート: %@（既定の書式で書き出します）" = "File name template: %@ (exporting with the default format)";
+
+/* MARK: - 書き出しログ */
+"Split 書き出しログ" = "Split Export Log";
+"日時: %@" = "Date: %@";
+"入力: %@" = "Input: %@";
+"設定: %@" = "Settings: %@";
+"所要時間: %.1f 秒" = "Elapsed: %.1f s";
+"成功" = "OK";
+"失敗" = "FAILED";
+"（中止しました）" = "(Cancelled)";
+
+/* MARK: - 書き出し対象の選択 */
+"先に動画を読み込んでください。" = "Open a video first.";
+"In/Out を指定してください。" = "Set In and Out points.";
+"書き出すクリップを一覧で選択してください。" = "Select a clip to export in the list.";
+"選択中のクリップ（%lld 番）はチェックが外れています。チェックを入れてから書き出してください。" = "The selected clip (#%lld) is unchecked. Check it before exporting.";
+"リストが空です。In/Out を指定して「＋ 追加」を押してください。" = "The clip list is empty. Set In/Out points and click + to add a clip.";
+"書き出すクリップがありません（すべてのチェックが外れています）。" = "No clips to export (all clips are unchecked).";
+"%lld 番目のクリップ: %@" = "Clip %lld: %@";
+"In 点が負の値です。" = "The In point is negative.";
+"区間が短すぎます (In 点と Out 点を離してください)。" = "The range is too short (move the In and Out points farther apart).";
+"In 点が動画の長さを超えています。" = "The In point is past the end of the video.";
+
+/* MARK: - 状態表示 */
+"動画をドロップするか、⌘O で開いてください。" = "Drop a video here or press ⌘O to open one.";
+"フォルダに動画がありません: %@" = "No videos in folder: %@";
+"切り出す動画を選んでください" = "Choose a video to cut";
+"連続タイムラインとして読み込むフォルダを選んでください" = "Choose a folder to open as a continuous timeline";
+"読み込み中: %@" = "Loading: %@";
+"読み込めなかったファイル: %@" = "Couldn't open: %@";
+"プロキシを作れませんでした（元ファイルで表示します）: %@" = "Couldn't create a proxy (showing the original instead): %@";
+"見つからないファイルがあります" = "Some Files Are Missing";
+"残りのファイルだけで開きますか？" = "Open the project with the remaining files?";
+"プロジェクトを開けません: %@" = "Can't open the project: %@";
+"保存する内容がありません。先に動画を読み込んでください。" = "Nothing to save. Open a video first.";
+"プロジェクトを保存しました: %@" = "Project saved: %@";
+"保存できませんでした: %@" = "Couldn't save: %@";
+"取り消せる操作はありません。" = "Nothing to undo.";
+"取り消しました: %@" = "Undo: %@";
+"やり直しました: %@" = "Redo: %@";
+"（キーフレームへ %+.3f 秒 吸着）" = " (snapped %+.3f s to a keyframe)";
+"In 点: %@" = "In: %@";
+"Out 点: %@" = "Out: %@";
+"In 点と Out 点を指定してから追加してください。" = "Set In and Out points before adding a clip.";
+"クリップを追加しました（計 %lld 件）。" = "Clip added (%lld total).";
+"クリップを削除しました（残り %lld 件）。" = "Clip deleted (%lld left).";
+"%@ では切れません（区間の端に近すぎるか、分けられる区間がありません）。" = "Can't cut at %@ (too close to an edge, or there's nothing to split).";
+"%@ では切れません。" = "Can't cut at %@.";
+"%1$@ – %2$@ を %3$@ で分けて 2 件追加しました（計 %4$lld 件）。" = "Split %1$@ – %2$@ at %3$@ into 2 clips (%4$lld total).";
+"%1$@ で %2$lld 件のクリップを分割しました（計 %3$lld 件）。" = "Cut at %1$@ — clips split: %2$lld (%3$lld total).";
+"カッター: ON（タイムラインをクリックした位置で分割します。Esc で終了）" = "Cutter: On (click the timeline to split; press Esc to finish)";
+"カッター: OFF" = "Cutter: Off";
+"これより後にシーンの切り替わりはありません。" = "No later scene change.";
+"これより前にシーンの切り替わりはありません。" = "No earlier scene change.";
+"シーン %@ をクリップに追加しました。" = "Added scene %@ as a clip.";
+"%lld 件のシーンをクリップに追加しました。" = "Scenes added as clips: %lld.";
+"ループ再生: ON" = "Loop: On";
+"ループ再生: OFF" = "Loop: Off";
+
+/* MARK: - 取り消しの名前 */
+"In 点の設定" = "Set In Point";
+"Out 点の設定" = "Set Out Point";
+"In/Out の解除" = "Clear In/Out";
+"クリップの追加" = "Add Clip";
+"クリップの削除" = "Delete Clip";
+"全クリップの消去" = "Remove All Clips";
+"チェックを入れる" = "Check Clip";
+"チェックを外す" = "Uncheck Clip";
+"名前の変更" = "Rename";
+"メモの変更" = "Change Note";
+"並べ替え（%@）" = "Sort by %@";
+"並べ替え" = "Reorder";
+"カット" = "Cut";
+"シーンを In/Out に" = "Set In/Out to Scene";
+
+/* MARK: - 読み込みのエラー */
+"%1$@ ほか %2$lld 本" = "%1$@ + %2$lld more";
+"読み込めるファイルがありません: %@" = "No files could be opened: %@";
+"%@（見つかりません）" = "%@ (not found)";
+"%@（読み取りの権限がありません）" = "%@ (no read permission)";
+"%@（壊れているか、対応していない形式です）" = "%@ (damaged or unsupported format)";
+"ファイルが見つかりません: %@" = "File not found: %@";
+"この形式は開けません: %@" = "Can't open this format: %@";
+"映像も音声も含まれていません: %@" = "No video or audio: %@";
+"プロジェクトの形式が不正です。" = "The project file is invalid.";
+"このプロジェクトは新しい版の Split で作られています (format %lld)。" = "This project was created with a newer version of Split (format %lld).";
+"ffmpeg が見つかりません（この形式の処理には ffmpeg が必要です）" = "ffmpeg not found (this format requires ffmpeg)";
+"ffmpeg が失敗しました (code %@): %@" = "ffmpeg failed (code %@): %@";
+"ffmpeg が応答しなくなったため中止しました" = "Stopped because ffmpeg stopped responding";
+"映像トラックがありません" = "No video track";
+"プロキシを書き出せませんでした: %@" = "Couldn't write the proxy: %@";
+"プロキシの尺が元と合わないため使いません" = "Proxy not used because its duration doesn't match the original";
+"入力を追加できません" = "Couldn't add the input";
+"デコーダーを作れませんでした (%@)" = "Couldn't create the decoder (%@)";
+"デコードに失敗しました (%@)" = "Decoding failed (%@)";
+"サンプルを読めませんでした: %@" = "Couldn't read samples: %@";
+"メモリ不足" = "out of memory";
+"合成動画を書き出せませんでした: %@" = "Couldn't write the test video: %@";
+
+/* MARK: - 設定 */
+"言語" = "Language";
+"システムに合わせる" = "System Default";
+"言語の変更は Split を再起動すると反映されます。" = "The new language takes effect after Split relaunches.";
+"今すぐ再起動" = "Relaunch Now";
+"完了・失敗を通知で知らせる" = "Notify When Exports Finish or Fail";
+"一般" = "General";
+"プレビューだけを軽い 720p で表示します。解析・In/Out・書き出しは常に元の動画を使います。" = "Only the preview uses a lightweight 720p copy. Analysis, In/Out points, and export always use the original video.";
+"プレビューと解析" = "Preview & Analysis";
+"キャッシュ" = "Cache";
+"すべて削除" = "Clear All";
+"ストレージ" = "Storage";
+"見つかりません（MKV/WebM/AVI の読み込みと MP3/WebM/MKV の書き出しに必要）" = "Not found (needed to open MKV/WebM/AVI and to export MP3/WebM/MKV)";
+"外部ツール" = "External Tools";
+"索引" = "Index";
+"サムネイル" = "Thumbnails";
+"保存していない変更があります" = "You Have Unsaved Changes";
+"再起動の前にプロジェクトを保存しますか？保存しない変更は失われます。" = "Save the project before relaunching? Unsaved changes will be lost.";
+"保存して再起動" = "Save and Relaunch";
+"保存せずに再起動" = "Relaunch Without Saving";
+"再起動できませんでした: %@" = "Couldn't relaunch: %@";
+
+/* MARK: - 自己診断（--selftest） */
+"Split %@ 自己診断" = "Split %@ self-test";
+"Metal（シェーダーの実行時コンパイル）" = "Metal (runtime shader compilation)";
+"GPU を使えません" = "GPU unavailable";
+"ハードウェアデコード H.264" = "Hardware decoding H.264";
+"ハードウェアデコード HEVC" = "Hardware decoding HEVC";
+"ハードウェアエンコード" = "Hardware encoding";
+"情報  FFmpeg: %@" = "Info  FFmpeg: %@";
+"なし（MKV/WebM/AVI 入力と MP3/WebM/MKV 出力は使えません）" = "none (MKV/WebM/AVI input and MP3/WebM/MKV output are unavailable)";
+"キャッシュフォルダへの書き込み" = "Writing to the cache folder";
+"合成素材の作成 %@" = "Creating test media %@";
+"すべての点検に合格しました。" = "All checks passed.";
+"%lld 件の点検に失敗しました。" = "Checks failed: %lld.";
+"メタ情報" = "Metadata";
+"サンプル索引" = "Sample index";
+"サンプル直読みできない素材です" = "Samples can't be read directly from this file";
+"%1$lld フレーム / キーフレーム %2$lld 個 (%3$@ ms)" = "%1$lld frames / %2$lld keyframes (%3$@ ms)";
+"ランダムシーク" = "Random seek";
+"%lld 回、違うフレームが返りました" = "Wrong frame returned %lld times";
+"中央値 %1$.1f ms / 最大 %2$.1f ms" = "median %1$.1f ms / max %2$.1f ms";
+"音声波形ピラミッド" = "Audio waveform pyramid";
+"音声を読めません" = "Couldn't read the audio";
+"%lld 段" = "%lld levels";
+"プロキシ（720p）" = "Proxy (720p)";
+"%1$.1f 秒（%2$.1f 倍速）" = "%1$.1f s (%2$.1f× real time)";
+"シーン検出" = "Scene detection";
+"%1$lld 箇所（期待 %2$lld）" = "%1$lld found (expected %2$lld)";
+"%lld 箇所" = "%lld found";
+"書き出し（無劣化）" = "Export (lossless)";
+"書き出し（再エンコード）" = "Export (re-encode)";
+"結果がありません" = "No result";
+"方式が想定と違います: %@" = "Unexpected method: %@";
+"%.1f 秒" = "%.1f s";
+"読み込み" = "Loading";
+"AVFoundation で開けない形式で、FFmpeg も見つかりません" = "AVFoundation can't open this format and FFmpeg wasn't found";
+"メタ情報（FFmpeg）" = "Metadata (FFmpeg)";
+"キーフレーム（FFmpeg）" = "Keyframes (FFmpeg)";
+"%lld 個" = "%lld found";
+"プレビュー用プロキシ（FFmpeg）" = "Preview proxy (FFmpeg)";
+"書き出し（FFmpeg・無劣化）" = "Export (FFmpeg, lossless)";
+
+/* MARK: - キーフレームの解析状態 */
+"キーフレームを解析中…" = "Analyzing keyframes…";
+"キーフレームを解析しています。終わってから書き出してください。" = "Keyframes are still being analyzed. Export when the analysis finishes.";

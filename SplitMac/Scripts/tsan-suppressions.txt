@@ -1,0 +1,5 @@
+# Thread Sanitizer の抑制リスト（TSAN_OPTIONS=suppressions=… として使う）
+#
+# 現在、抑制が必要な既知の誤検出はない。
+# （以前は TextureLease の可変プロパティを Metal の完了スレッドで読むことが報告されていたが、
+#  不変（let のみ）に変えて解消した。commit → 完了ハンドラの順序は Metal が保証する）

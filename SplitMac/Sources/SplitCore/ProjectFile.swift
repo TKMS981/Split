@@ -1,0 +1,226 @@
+import Foundation
+
+/// 編集モード（単一 = In/Out の 1 箇所、複数一括 = クリップ一覧）。
+public enum EditMode: String, CaseIterable, Sendable, Codable {
+    case single = "単一"
+    case batch = "複数一括"
+}
+
+/// プロジェクトファイル（.splitproj）の中身。
+///
+/// 形式 2（ネイティブ版）で保存し、形式 1（Python 版、秒の float）も読み込める。
+/// パスは絶対パスとプロジェクトからの相対パスの両方を書くので、フォルダごと移動しても開ける。
+public struct ProjectFile: Sendable, Equatable {
+    public static let formatVersion = 2
+    public static let fileExtension = "splitproj"
+
+    public var sources: [URL] = []
+    public var edit = EditState()
+    public var position: MediaTime = .zero
+    public var outputDirectory: URL?
+    public var export = ExportSettings()
+    public var snapToKeyframes = true
+    public var mode = EditMode.single
+    public var showWaveform = true
+    public var loop = false
+    public var savedAt: String = ""
+    public var appVersion: String = ""
+
+    public init() {}
+
+    public enum Failure: Error, Equatable, LocalizedError {
+        case malformed
+        case newerFormat(Int)
+
+        public var errorDescription: String? {
+            switch self {
+            case .malformed: L10n.tr("プロジェクトの形式が不正です。")
+            case .newerFormat(let version): L10n.tr("このプロジェクトは新しい版の Split で作られています (format %lld)。", version)
+            }
+        }
+    }
+
+    // MARK: - 保存
+
+    public func encoded(projectURL: URL?, appVersion: String, now: Date = Date()) throws -> Data {
+        let baseDirectory = projectURL?.deletingLastPathComponent().standardizedFileURL
+        let sources: [[String: Any]] = self.sources.map { url in
+            var entry: [String: Any] = ["path": url.standardizedFileURL.path]
+            if let baseDirectory, let relative = Self.relativePath(url.standardizedFileURL, from: baseDirectory) {
+                entry["relative"] = relative
+            }
+            return entry
+        }
+        let clips: [[String: Any]] = edit.clips.map { clip in
+            [
+                "id": clip.id.uuidString,
+                "start": Self.round4(clip.start.seconds), "end": Self.round4(clip.end.seconds),
+                "start_flicks": clip.start.flicks, "end_flicks": clip.end.flicks,
+                "name": clip.name, "note": clip.note, "seq": clip.seq, "enabled": clip.enabled,
+            ]
+        }
+        var editDict: [String: Any] = [
+            "position": Self.round4(position.seconds), "position_flicks": position.flicks, "clips": clips,
+        ]
+        editDict["in_point"] = edit.inPoint.map { Self.round4($0.seconds) } ?? NSNull()
+        editDict["out_point"] = edit.outPoint.map { Self.round4($0.seconds) } ?? NSNull()
+        if let inPoint = edit.inPoint { editDict["in_flicks"] = inPoint.flicks }
+        if let outPoint = edit.outPoint { editDict["out_flicks"] = outPoint.flicks }
+
+        var crop: Any = NSNull()
+        if let ratio = export.crop { crop = [ratio.x, ratio.y, ratio.width, ratio.height] }
+        let exportDict: [String: Any] = [
+            "output_dir": outputDirectory?.path ?? "",
+            "container": export.container.rawValue,
+            "audio_mode": export.audioMode.rawValue,
+            "video_preset": export.videoPreset.rawValue,
+            "stream_copy": export.streamCopy,
+            "cut_accuracy": export.cutAccuracy.rawValue,
+            "codec": export.codec.rawValue,
+            "snap_keyframes": snapToKeyframes,
+            "name_template": export.nameTemplate,
+            "merge_clips": export.mergeClips,
+            "crop": crop,
+        ]
+        let formatter = ISO8601DateFormatter()
+        formatter.formatOptions = [.withInternetDateTime]
+        let payload: [String: Any] = [
+            "app": "Split", "format": Self.formatVersion, "app_version": appVersion,
+            "saved_at": formatter.string(from: now),
+            "sources": sources, "edit": editDict, "export": exportDict,
+            "view": ["mode": mode.rawValue, "show_waveform": showWaveform, "loop": loop],
+        ]
+        return try JSONSerialization.data(withJSONObject: payload, options: [.prettyPrinted, .sortedKeys])
+    }
+
+    /// 原子的に書き込む（一時ファイルへ書いてから置き換える）。
+    public func write(to url: URL, appVersion: String) throws {
+        let data = try encoded(projectURL: url, appVersion: appVersion)
+        try data.write(to: url, options: [.atomic])
+    }
+
+    // MARK: - 読み込み
+
+    public static func read(from url: URL) throws -> ProjectFile {
+        try decode(Data(contentsOf: url), projectURL: url)
+    }
+
+    public static func decode(_ data: Data, projectURL: URL?) throws -> ProjectFile {
+        guard let payload = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] else {
+            throw Failure.malformed
+        }
+        if let version = int(payload["format"]), version > formatVersion { throw Failure.newerFormat(version) }
+        let baseDirectory = projectURL?.deletingLastPathComponent()
+        var file = ProjectFile()
+
+        for entry in payload["sources"] as? [Any] ?? [] {
+            if let url = resolve(entry, baseDirectory: baseDirectory) { file.sources.append(url) }
+        }
+
+        let edit = payload["edit"] as? [String: Any] ?? [:]
+        var state = EditState()
+        for case let raw as [String: Any] in edit["clips"] as? [Any] ?? [] {
+            guard let start = time(raw, flicks: "start_flicks", seconds: "start") ?? .some(.zero),
+                  let end = time(raw, flicks: "end_flicks", seconds: "end") else { continue }
+            let id = (raw["id"] as? String).flatMap(UUID.init(uuidString:)) ?? UUID()
+            // 旧版には enabled が無い。無ければ書き出す側に倒す
+            let enabled = (raw["enabled"] as? Bool) ?? true
+            state.add(Clip(id: id, range: TimeRange(start: start, end: end),
+                           name: raw["name"] as? String ?? "", note: raw["note"] as? String ?? "",
+                           seq: int(raw["seq"]) ?? 0, enabled: enabled))
+        }
+        state.inPoint = time(edit, flicks: "in_flicks", seconds: "in_point")
+        state.outPoint = time(edit, flicks: "out_flicks", seconds: "out_point")
+        file.edit = state
+        file.position = time(edit, flicks: "position_flicks", seconds: "position") ?? .zero
+
+        let export = payload["export"] as? [String: Any] ?? [:]
+        if let dir = export["output_dir"] as? String, !dir.isEmpty { file.outputDirectory = URL(fileURLWithPath: dir) }
+        var settings = ExportSettings()
+        settings.container = (export["container"] as? String).flatMap(ExportSettings.Container.init(rawValue:)) ?? .sameAsSource
+        settings.audioMode = (export["audio_mode"] as? String).flatMap(ExportSettings.AudioMode.init(rawValue:)) ?? .both
+        settings.videoPreset = (export["video_preset"] as? String).flatMap(ExportSettings.VideoPreset.init(rawValue:)) ?? .original
+        settings.streamCopy = (export["stream_copy"] as? Bool) ?? true
+        settings.cutAccuracy = (export["cut_accuracy"] as? String).flatMap(ExportSettings.CutAccuracy.init(rawValue:)) ?? .roundToKeyframe
+        settings.codec = (export["codec"] as? String).flatMap(ExportSettings.VideoCodec.init(rawValue:)) ?? .h264
+        let template = (export["name_template"] as? String) ?? ""
+        settings.nameTemplate = template.isEmpty ? NameTemplate.defaultTemplate : template
+        settings.mergeClips = (export["merge_clips"] as? Bool) ?? false
+        if let crop = export["crop"] as? [Any], crop.count == 4 {
+            let values = crop.compactMap(double)
+            if values.count == 4 {
+                settings.crop = ExportSettings.CropRatio(x: values[0], y: values[1], width: values[2], height: values[3])
+            }
+        }
+        file.export = settings
+        file.snapToKeyframes = (export["snap_keyframes"] as? Bool) ?? true
+
+        let view = payload["view"] as? [String: Any] ?? [:]
+        file.mode = (view["mode"] as? String).flatMap(EditMode.init(rawValue:)) ?? (state.count > 0 ? .batch : .single)
+        file.showWaveform = (view["show_waveform"] as? Bool) ?? true
+        file.loop = (view["loop"] as? Bool) ?? false
+        file.savedAt = payload["saved_at"] as? String ?? ""
+        file.appVersion = payload["app_version"] as? String ?? ""
+        return file
+    }
+
+    /// 見つからない元ファイル。
+    public var missingSources: [URL] {
+        sources.filter { !FileManager.default.fileExists(atPath: $0.path) }
+    }
+
+    /// 既定のファイル名（最初の元ファイル名 + .splitproj）。
+    public static func defaultFilename(for sources: [URL]) -> String {
+        let stem = sources.first?.deletingPathExtension().lastPathComponent ?? "untitled"
+        return FileNameSanitizer.sanitize(stem, fallback: "untitled") + "." + fileExtension
+    }
+
+    // MARK: - 小道具
+
+    private static func resolve(_ entry: Any, baseDirectory: URL?) -> URL? {
+        if let path = entry as? String { return path.isEmpty ? nil : URL(fileURLWithPath: path) }
+        guard let dict = entry as? [String: Any] else { return nil }
+        let absolute = (dict["path"] as? String).map { URL(fileURLWithPath: $0) }
+        if let absolute, FileManager.default.fileExists(atPath: absolute.path) { return absolute }
+        // 絶対パスが見つからなければ、プロジェクトからの相対パスで探す（フォルダごと移動したとき）
+        if let relative = dict["relative"] as? String, let baseDirectory {
+            let candidate = baseDirectory.appendingPathComponent(relative).standardizedFileURL
+            if FileManager.default.fileExists(atPath: candidate.path) { return candidate }
+        }
+        return absolute
+    }
+
+    private static func relativePath(_ url: URL, from base: URL) -> String? {
+        let target = url.pathComponents
+        let origin = base.pathComponents
+        guard target.first == origin.first else { return nil }
+        var common = 0
+        while common < min(target.count, origin.count) && target[common] == origin[common] { common += 1 }
+        let ups = Array(repeating: "..", count: origin.count - common)
+        let rest = Array(target[common...])
+        let parts = ups + rest
+        return parts.isEmpty ? nil : parts.joined(separator: "/")
+    }
+
+    private static func time(_ dict: [String: Any], flicks: String, seconds: String) -> MediaTime? {
+        if let value = dict[flicks] as? NSNumber { return MediaTime(flicks: value.int64Value) }
+        if let value = double(dict[seconds] as Any) { return MediaTime(seconds: value) }
+        return nil
+    }
+
+    private static func double(_ value: Any) -> Double? {
+        if value is NSNull { return nil }
+        if let number = value as? NSNumber, CFGetTypeID(number) != CFBooleanGetTypeID() { return number.doubleValue }
+        if let text = value as? String { return Double(text) }
+        return nil
+    }
+
+    private static func int(_ value: Any?) -> Int? {
+        guard let value else { return nil }
+        if let number = value as? NSNumber { return number.intValue }
+        if let text = value as? String { return Int(text) }
+        return nil
+    }
+
+    private static func round4(_ value: Double) -> Double { (value * 10_000).rounded() / 10_000 }
+}

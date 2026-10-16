@@ -1,33 +1,12 @@
-# Python
-__pycache__/
-*.py[cod]
-*.egg-info/
-.Python
+# ネイティブ版のビルド成果物・SwiftPM の作業フォルダは SplitMac/.gitignore で除外している
 
-# 仮想環境 (環境ごとに作り直すもの)
-.venv/
-venv/
-env/
-
-# PyInstaller のビルド成果物 (.app / .dmg は容量が大きいため配布は Releases で)
-build/dist/
-build/work/
-dist/
-*.spec.bak
-
-# テストの一時ファイル
-tools/.perf_test_config/
-tools/.perf_media/
-*.log
+# 旧 Python 版の配布物（build/dist/Split.app・Split.dmg）。ネイティブ版の notarization まで手元に残す
+build/
 
 # macOS
 .DS_Store
 .AppleDouble
 .LSOverride
-
-# Windows
-Thumbs.db
-Desktop.ini
 
 # エディタ
 .vscode/

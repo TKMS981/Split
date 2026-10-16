@@ -1,0 +1,62 @@
+# XcodeGen の定義（Xcode 導入後に `xcodegen generate` で Split.xcodeproj を作る）。
+#
+#   xcodegen generate
+#   xcodebuild -project Split.xcodeproj -scheme Split -configuration Release build
+#   xcodebuild -project Split.xcodeproj -scheme Split test
+#   xcodebuild -project Split.xcodeproj -scheme Split -configuration Release archive -archivePath dist/Split.xcarchive
+#
+# ライブラリ（SplitCore / SplitMedia / SplitRender）は同じフォルダの Package.swift をローカルパッケージとして使う。
+# Xcode 環境ではシェーダーの事前コンパイルや Instruments がそのまま使える。
+name: Split
+options:
+  bundleIdPrefix: app.split
+  deploymentTarget:
+    macOS: "15.0"
+  createIntermediateGroups: true
+packages:
+  SplitKit:
+    path: .
+settings:
+  base:
+    SWIFT_VERSION: "6.0"
+    ARCHS: arm64
+    MACOSX_DEPLOYMENT_TARGET: "15.0"
+targets:
+  Split:
+    type: application
+    platform: macOS
+    sources:
+      - path: Sources/SplitApp
+    resources:
+      - path: Resources/Split.icns
+      - path: Resources/en.lproj
+      - path: Resources/ja.lproj
+    dependencies:
+      - package: SplitKit
+        product: SplitCore
+      - package: SplitKit
+        product: SplitMedia
+      - package: SplitKit
+        product: SplitRender
+    info:
+      path: Resources/Info.plist
+    entitlements:
+      path: Resources/Split.entitlements
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: app.split.Split
+        PRODUCT_NAME: Split
+        ENABLE_HARDENED_RUNTIME: YES
+        CODE_SIGN_STYLE: Automatic
+        CURRENT_PROJECT_VERSION: 1
+        MARKETING_VERSION: 2.0.0
+schemes:
+  Split:
+    build:
+      targets:
+        Split: all
+    test:
+      targets:
+        - package: SplitKit/SplitCoreTests
+        - package: SplitKit/SplitMediaTests
+        - package: SplitKit/SplitRenderTests

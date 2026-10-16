@@ -1,0 +1,7 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<!-- Hardened Runtime 用。外部プロセス（FFmpeg）の起動に特別な権限は要らない。
+     任意の場所の動画を扱うため App Sandbox は使わない。 -->
+<dict/>
+</plist>
