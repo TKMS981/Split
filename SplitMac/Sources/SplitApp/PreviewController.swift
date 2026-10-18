@@ -60,7 +60,8 @@ final class PositionLabelView: NSView {
         layer?.addSublayer(textLayer)
         setAccessibilityElement(true)
         setAccessibilityRole(.staticText)
-        setText("00:00:00.000 / 00:00:00.000")
+        // 最初の表示は間引かない（間引きの基準時刻が作った瞬間なので、force なしだと捨てられ、動画を開くまで何も出なかった）
+        setText("00:00:00.000 / 00:00:00.000", force: true)
     }
 
     @available(*, unavailable)

@@ -15,7 +15,7 @@ struct SplitApp: App {
         // 1 ウィンドウ = 1 文書（二重起動は LaunchServices が防ぎ、ファイルは既存のウィンドウへ渡る）
         Window("Split", id: "main") {
             ContentView(model: model)
-                .frame(minWidth: 1120, minHeight: 640)   // サイドバー + プレビュー（最小の再生コントロール）+ インスペクタが収まる幅
+                .frame(minWidth: 960, minHeight: 640)   // プレビュー（最小 420pt）+ 右パネル（300pt〜）+ 再生コントロールが収まる幅
                 .onAppear {
                     delegate.model = model
                     KeyboardRouter.shared.install(model: model)
@@ -97,7 +97,7 @@ struct SplitCommands: Commands {
             Button("プロジェクトを保存") { model.saveProject() }.keyboardShortcut("s").disabled(!model.hasMedia)
             Button("プロジェクトを別名で保存…") { model.saveProject(as: true) }.keyboardShortcut("s", modifiers: [.command, .shift]).disabled(!model.hasMedia)
             Divider()
-            Button("書き出し") { model.startExport() }.keyboardShortcut("e").disabled(!model.hasMedia)
+            Button("書き出し") { model.startExport() }.keyboardShortcut("e").disabled(!model.canStartExport)
             Button("書き出しを中止") { model.cancelExport() }.disabled(model.exportProgress == nil)
         }
         CommandGroup(replacing: .undoRedo) {
@@ -141,7 +141,7 @@ struct SplitCommands: Commands {
         CommandGroup(after: .sidebar) {
             Toggle("音声波形を表示", isOn: Binding(get: { model.showWaveform }, set: { model.showWaveform = $0 }))
             Toggle("4K などでプロキシを使う", isOn: Binding(get: { model.useProxy }, set: { model.useProxy = $0 }))
-            Toggle("書き出し設定（インスペクタ）", isOn: Binding(get: { model.inspectorShown }, set: { model.inspectorShown = $0 }))
+            Toggle("インスペクタを表示", isOn: Binding(get: { model.inspectorShown }, set: { model.inspectorShown = $0 }))
                 .keyboardShortcut("i", modifiers: [.command, .option])
         }
     }

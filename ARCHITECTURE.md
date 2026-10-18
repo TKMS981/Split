@@ -49,7 +49,7 @@
 | `SplitApp` | executable（`Split`） | 上記すべて, SwiftUI, AppKit |
 | `split-bench` | executable（開発用、配布物に含めない） | SplitCore, SplitMedia |
 | `split-qa` | executable（開発用、配布物に含めない） | SplitCore, SplitMedia, SplitRender |
-| `SplitCoreTests` / `SplitMediaTests` / `SplitRenderTests` / `SplitAppTests` | Swift Testing（155 件） | |
+| `SplitCoreTests` / `SplitMediaTests` / `SplitRenderTests` / `SplitAppTests` | Swift Testing（163 件） | |
 
 外部パッケージへの依存は無い。`Scripts/build_app.sh` は `--product Split` だけをビルドし、`.app` には実行ファイル・`Info.plist`・アイコンだけを入れる。
 
@@ -315,6 +315,18 @@ passthrough が実行時に失敗して再エンコードでやり直した場�
 | サニタイザー | `swift build -Xswiftc -sanitize=address|thread` のアプリを UI から酷使する（REBUILD_PLAN.md §6.1） |
 
 ## 12. UI 層（見た目・表示言語・書き出しの後）
+
+### 12.0 画面の構成（UI 2.0）
+
+- `ContentView`: 上段に「プレビュー（主役） | 右のインスペクタ」、その下にウィンドウ幅いっぱいの再生コントロール・
+  タイムライン・ステータス。プレビューの左には何も置かない（以前の左のクリップ一覧のサイドバーは廃止）。
+- インスペクタ（`InspectorPanel`）はタブ `InspectorTab`（クリップ・書き出し・クロップ・プロジェクト）で中身を切り替える。
+  中身は既存のビュー（`ClipListView`・`ExportInspector`）と、クロップ・プロジェクトの小さなビュー。開いているタブは
+  `UserDefaults` に保存する。幅はウィンドウの 27%（300〜400pt）で、最小のウィンドウ（960pt）でもプレビューに 420pt 以上残す。
+- 書き出しボタンの有効 / 無効は `EditorModel.canStartExport`（動画あり・書き出し中でない・キーフレームの解析済み）に
+  まとめ、ツールバー・書き出しタブ・メニューで同じ条件を使う。
+- Liquid Glass（macOS 26 以降）は操作の層だけ: ツールバー・インスペクタのタブ・書き出しボタン・In / Out と追加のボタン・
+  プレビューの上の小さな操作。映像とタイムラインはコンテンツの層として使わない。macOS 15 では標準のボタンと material。
 
 ### 12.1 見た目の定義（`SplitApp/Design.swift`）
 

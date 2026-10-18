@@ -42,7 +42,7 @@
 | 自己診断 `--selftest` | `main.py --selftest` | `Split --selftest [動画]` | 実装 |
 | 表示言語 | 日本語のみ | 日本語 / English（設定 › 言語、既定は macOS の言語設定。`Localizable.strings`） | **拡張** |
 | 書き出し後の操作 | 「出力フォルダを開く」 | 完了画面に「共有…」（macOS 標準の共有。AirDrop など）・「Finder で表示」・「完了」 | **拡張** |
-| 単体テスト 90 件 | unittest | Swift Testing 155 件（Core / Media / Render / App。翻訳の点検を含む）+ 実素材検証 `split-qa` + サニタイザーでの UI 酷使 | 実装 |
+| 単体テスト 90 件 | unittest | Swift Testing 163 件（Core / Media / Render / App。翻訳の点検を含む）+ 実素材検証 `split-qa` + サニタイザーでの UI 酷使 | 実装 |
 
 ## 2. macOS 標準機能へ置き換えたもの
 

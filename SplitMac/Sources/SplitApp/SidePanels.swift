@@ -13,12 +13,10 @@ struct ClipListView: View {
 
     var body: some View {
         VStack(spacing: 0) {
-            HStack(alignment: .firstTextBaseline, spacing: Spacing.s) {
-                VStack(alignment: .leading, spacing: Spacing.xxs) {
-                    SectionHeader("クリップ")
-                    if !summary.isEmpty {
-                        Text(summary).font(Typography.numeric).foregroundStyle(.secondary).lineLimit(1)
-                    }
+            // タブの名前（クリップ）が見出しを兼ねるので、ここは件数と操作だけ
+            HStack(spacing: Spacing.s) {
+                if !summary.isEmpty {
+                    Text(summary).font(Typography.numeric).foregroundStyle(.secondary).lineLimit(1)
                 }
                 Spacer(minLength: Spacing.xs)
                 Menu {
@@ -69,7 +67,7 @@ struct ClipListView: View {
                     }
                 }
             }
-            .listStyle(.sidebar)
+            .listStyle(.inset)
             .overlay {
                 if model.clips.isEmpty {
                     EmptyStateView(systemImage: "scissors", title: "クリップはまだありません",
@@ -192,6 +190,20 @@ struct ExportInspector: View {
         // 文書（hasMedia・mediaInfo の元）は観測の対象外なので、読み込み・閉じたことを版数で知る
         _ = model.documentRevision
         return Form {
+            if !model.hasMedia {
+                Section {
+                    Label {
+                        VStack(alignment: .leading, spacing: Spacing.xxs) {
+                            Text("書き出す動画がありません").font(Typography.emphasized)
+                            Text("動画を開くと、ここで書き出し方法を設定できます。")
+                                .font(Typography.secondary).foregroundStyle(.secondary)
+                                .fixedSize(horizontal: false, vertical: true)
+                        }
+                    } icon: {
+                        Image(systemName: "film").foregroundStyle(.secondary)
+                    }
+                }
+            }
             Section {
                 if model.mode == .batch {
                     Picker("書き出す範囲", selection: $model.exportScope) {
@@ -256,21 +268,6 @@ struct ExportInspector: View {
                 }
             } header: {
                 SectionHeader("無劣化カット")
-            }
-
-            Section {
-                HStack(spacing: Spacing.s) {
-                    Toggle("範囲を指定", isOn: $model.cropEditing).toggleStyle(.button)
-                        .disabled(!model.hasMedia)
-                    Button("解除") { model.setCrop(nil) }.disabled(model.exportSettings.crop == nil)
-                    Spacer(minLength: 0)
-                    if let crop = model.exportSettings.crop, let info = model.mediaInfo,
-                       let rect = crop.pixelRect(frameWidth: info.width, frameHeight: info.height) {
-                        Text(rect.describe).font(Typography.numeric).foregroundStyle(.secondary)
-                    }
-                }
-            } header: {
-                SectionHeader("クロップ")
             }
 
             Section {
@@ -347,8 +344,8 @@ struct ExportInspector: View {
                         .frame(maxWidth: .infinity)
                 }
                 .controlSize(.large)
-                .buttonStyle(.borderedProminent)
-                .disabled(!model.hasMedia || model.exportProgress != nil)
+                .prominentButton()
+                .disabled(!model.canStartExport)
             }
             .padding(Spacing.l)
             .background(.bar)

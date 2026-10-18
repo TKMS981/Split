@@ -220,3 +220,45 @@ struct ProminentButtonStyle: ViewModifier {
 extension View {
     func prominentButton() -> some View { modifier(ProminentButtonStyle()) }
 }
+
+// MARK: - Liquid Glass
+
+// Liquid Glass は操作の層（ツールバー・パネルのタブ・主な操作ボタン・コンテンツの上に浮かぶ小さな操作）だけに使い、
+// プレビューの映像とタイムラインには使わない。macOS 26 より前は標準の material とボタンで同じ階層を表す。
+// 透明度を下げる設定（アクセシビリティ）ではシステムが Glass を不透明な表示に切り替える。
+
+extension View {
+    /// コンテンツの上に浮かぶ小さな操作 UI の背景。
+    @ViewBuilder
+    func controlGlass<S: Shape>(in shape: S) -> some View {
+        if #available(macOS 26.0, *) {
+            glassEffect(.regular, in: shape)
+        } else {
+            background(.regularMaterial, in: shape)
+        }
+    }
+
+    /// Glass の操作ボタン（In / Out など）。macOS 26 より前は枠付きの標準ボタン。
+    @ViewBuilder
+    func glassButton() -> some View {
+        if #available(macOS 26.0, *) {
+            buttonStyle(.glass)
+        } else {
+            buttonStyle(.bordered)
+        }
+    }
+}
+
+/// 近くに並ぶ Glass の部品をまとめる（macOS 26 以降は `GlassEffectContainer`。それより前はそのまま）。
+struct GlassGroup<Content: View>: View {
+    var spacing: CGFloat = Spacing.s
+    @ViewBuilder var content: () -> Content
+
+    var body: some View {
+        if #available(macOS 26.0, *) {
+            GlassEffectContainer(spacing: spacing) { content() }
+        } else {
+            content()
+        }
+    }
+}

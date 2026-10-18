@@ -46,7 +46,6 @@
 "シーン検出をやり直す" = "Detect Scenes Again";
 "音声波形を表示" = "Show Audio Waveform";
 "4K などでプロキシを使う" = "Use Proxies for 4K and Large Videos";
-"書き出し設定（インスペクタ）" = "Export Settings (Inspector)";
 
 /* MARK: - ツールバー・メイン画面 */
 "開く" = "Open";
@@ -60,7 +59,6 @@
 "KF 吸着" = "Snap to Keyframes";
 "In/Out とカット位置をキーフレームへ吸着（無劣化カットのズレを防ぐ）" = "Snap In/Out points and cuts to keyframes (keeps lossless cuts exact)";
 "インスペクタ" = "Inspector";
-"書き出し設定（インスペクタ）を表示 / 非表示 (⌥⌘I)" = "Show or hide export settings (⌥⌘I)";
 "書き出し (⌘E)" = "Export (⌘E)";
 "編集済み" = "Edited";
 "GIF が長くなります" = "This GIF Will Be Large";
@@ -451,3 +449,31 @@
 /* MARK: - キーフレームの解析状態 */
 "キーフレームを解析中…" = "Analyzing keyframes…";
 "キーフレームを解析しています。終わってから書き出してください。" = "Keyframes are still being analyzed. Export when the analysis finishes.";
+
+/* MARK: - 右側のパネル（UI 2.0） */
+"インスペクタを表示" = "Show Inspector";
+"インスペクタを表示 / 非表示 (⌥⌘I)" = "Show or hide the inspector (⌥⌘I)";
+"インスペクタのタブ" = "Inspector tabs";
+"プロジェクト" = "Project";
+"取り消す (⌘Z)" = "Undo (⌘Z)";
+"やり直す (⇧⌘Z)" = "Redo (⇧⌘Z)";
+"書き出す動画がありません" = "No Video to Export";
+"動画を開くと、ここで書き出し方法を設定できます。" = "Open a video to set up how it's exported.";
+"切り抜く動画がありません" = "No Video to Crop";
+"動画を開くと、書き出す範囲を切り抜けます。" = "Open a video to crop the area you export.";
+"プレビュー上をドラッグして、書き出す範囲を指定します。クロップすると再エンコードになります。" = "Drag on the preview to choose the area to export. Cropping requires re-encoding.";
+"現在の範囲" = "Current Area";
+"指定なし（全体）" = "None (full frame)";
+"プロジェクトがありません" = "No Project";
+"動画を開いて編集すると、プロジェクトとして保存できます。" = "Open and edit a video to save it as a project.";
+"ファイル" = "File";
+"未保存" = "Not saved";
+"状態" = "Status";
+"未保存の変更あり" = "Unsaved changes";
+"保存済み" = "Saved";
+"別名で保存…" = "Save As…";
+"素材" = "Source Media";
+"長さ" = "Duration";
+"解像度" = "Resolution";
+"フレームレート" = "Frame Rate";
+"書き出しの対象" = "Included";

@@ -5,19 +5,39 @@ import SplitRender
 import SwiftUI
 import UniformTypeIdentifiers
 
-/// メインウィンドウ: サイドバー（クリップ一覧）・プレビュー + タイムライン・インスペクタ（書き出し）。
+/// メインウィンドウ。
+///
+/// ```
+/// ┌ ツールバー ─────────────────────────────┐
+/// │ プレビュー（主役）          │ 右パネル  │
+/// │                            │（タブ）    │
+/// ├ 再生コントロール ─────────────────────────┤
+/// │ タイムライン                              │
+/// └ ステータス ──────────────────────────────┘
+/// ```
+/// プレビューの左には何も置かない。操作の対象（クリップ・書き出し・クロップ・プロジェクト）は右パネルのタブに集める。
 struct ContentView: View {
     @Bindable var model: EditorModel
     @ViewState private var dropTargeted = false
 
+    /// 右パネルの幅（ウィンドウの幅に合わせて 300〜400pt。プレビューを狭くしすぎない）
+    static func panelWidth(forWindowWidth width: CGFloat) -> CGFloat {
+        min(400, max(300, width * 0.27))
+    }
+
     var body: some View {
-        NavigationSplitView {
-            ClipListView(model: model)
-                .navigationSplitViewColumnWidth(min: 240, ideal: 290, max: 420)
-        } detail: {
+        GeometryReader { geometry in
             VStack(spacing: 0) {
-                PreviewArea(model: model)
-                    .frame(minHeight: 240)
+                HStack(spacing: 0) {
+                    PreviewArea(model: model)
+                        .frame(minWidth: 420, maxWidth: .infinity, minHeight: 240, maxHeight: .infinity)
+                    if model.inspectorShown {
+                        Divider()
+                        InspectorPanel(model: model)
+                            .frame(width: Self.panelWidth(forWindowWidth: geometry.size.width))
+                    }
+                }
+                Divider()
                 TransportBar(model: model)
                 Divider()
                 TimelineRepresentable(model: model)
@@ -25,21 +45,17 @@ struct ContentView: View {
                 Divider()
                 StatusBar(model: model)
             }
-            .overlay {
-                if dropTargeted {
-                    RoundedRectangle(cornerRadius: Radius.large).strokeBorder(Color.accentColor, lineWidth: 3).padding(Spacing.s)
-                        .accessibilityHidden(true)
-                }
+        }
+        .overlay {
+            if dropTargeted {
+                RoundedRectangle(cornerRadius: Radius.large).strokeBorder(Color.accentColor, lineWidth: 3).padding(Spacing.s)
+                    .accessibilityHidden(true)
             }
-            .dropDestination(for: URL.self) { urls, _ in
-                model.open(urls)
-                return !urls.isEmpty
-            } isTargeted: { dropTargeted = $0 }
         }
-        .inspector(isPresented: $model.inspectorShown) {
-            ExportInspector(model: model)
-                .inspectorColumnWidth(min: 280, ideal: 310, max: 400)
-        }
+        .dropDestination(for: URL.self) { urls, _ in
+            model.open(urls)
+            return !urls.isEmpty
+        } isTargeted: { dropTargeted = $0 }
         .toolbar { toolbar }
         .navigationTitle(model.title)
         .navigationSubtitle(model.isDirty ? L10n.tr("編集済み") : "")
@@ -62,6 +78,12 @@ struct ContentView: View {
         ToolbarItemGroup(placement: .navigation) {
             Button { model.presentOpenPanel() } label: { Label("開く", systemImage: "folder") }
                 .help("動画を開く (⌘O)")
+            Button { model.undo() } label: { Label("取り消す", systemImage: "arrow.uturn.backward") }
+                .disabled(!model.canUndo)
+                .help(model.undoLabel.map { L10n.tr("取り消す: %@", $0) } ?? L10n.tr("取り消す (⌘Z)"))
+            Button { model.redo() } label: { Label("やり直す", systemImage: "arrow.uturn.forward") }
+                .disabled(!model.canRedo)
+                .help(model.redoLabel.map { L10n.tr("やり直す: %@", $0) } ?? L10n.tr("やり直す (⇧⌘Z)"))
         }
         ToolbarItemGroup(placement: .principal) {
             Picker("モード", selection: $model.mode) {
@@ -84,12 +106,12 @@ struct ContentView: View {
                 Label("書き出し", systemImage: "square.and.arrow.down").labelStyle(.titleAndIcon)
             }
             .prominentButton()
-            .disabled(!model.hasMedia || model.exportProgress != nil)
+            .disabled(!model.canStartExport)
             .help("書き出し (⌘E)")
         }
         ToolbarItem(placement: .primaryAction) {
             Button { model.inspectorShown.toggle() } label: { Label("インスペクタ", systemImage: "sidebar.trailing") }
-                .help("書き出し設定（インスペクタ）を表示 / 非表示 (⌥⌘I)")
+                .help("インスペクタを表示 / 非表示 (⌥⌘I)")
         }
     }
 }
@@ -119,8 +141,9 @@ struct PreviewArea: View {
                                        message: "ここへ動画またはフォルダをドロップするか、⌘O で開きます。") {
                             HStack(spacing: Spacing.s) {
                                 Button("動画を開く…") { model.presentOpenPanel() }
-                                    .buttonStyle(.borderedProminent)
+                                    .prominentButton()
                                 Button("フォルダを開く…") { model.presentOpenFolderPanel() }
+                                    .glassButton()
                             }
                             .controlSize(.large)
                             .padding(.top, Spacing.xs)
@@ -175,9 +198,10 @@ struct CropOverlay: View {
                 }
                 if model.exportSettings.crop == nil {
                     Text("ドラッグして切り抜く範囲を指定します（Esc で終了）")
-                        .font(Typography.secondary).foregroundStyle(.white)
+                        .font(Typography.secondary).foregroundStyle(.primary)
                         .padding(.horizontal, Spacing.m).padding(.vertical, Spacing.xs)
-                        .background(.black.opacity(0.6), in: Capsule())
+                        .controlGlass(in: Capsule())
+                        .environment(\.colorScheme, .dark)
                         .position(x: video.midX, y: video.minY + 24)
                         .allowsHitTesting(false)
                 }
@@ -277,22 +301,28 @@ struct TransportBar: View {
         }
     }
 
+    /// In / Out と追加の操作（Liquid Glass のボタン。近くに並ぶので 1 つの入れ物にまとめる）。
     private func inOutControls(withFields: Bool) -> some View {
-        HStack(spacing: Spacing.s) {
-            HStack(spacing: Spacing.xs) {
-                Button { model.setInPoint() } label: { markerLabel("In", color: .inPoint) }.fixedSize().help("In 点をセット (I)")
-                if withFields { TimecodeField(value: model.state.inPoint, placeholder: "In") { model.setInPoint($0) } }
+        GlassGroup(spacing: Spacing.s) {
+            HStack(spacing: Spacing.s) {
+                HStack(spacing: Spacing.xs) {
+                    Button { model.setInPoint() } label: { markerLabel("In", color: .inPoint) }
+                        .glassButton().fixedSize().help("In 点をセット (I)")
+                    if withFields { TimecodeField(value: model.state.inPoint, placeholder: "In") { model.setInPoint($0) } }
+                }
+                HStack(spacing: Spacing.xs) {
+                    Button { model.setOutPoint() } label: { markerLabel("Out", color: .outPoint) }
+                        .glassButton().fixedSize().help("Out 点をセット (O)")
+                    if withFields { TimecodeField(value: model.state.outPoint, placeholder: "Out") { model.setOutPoint($0) } }
+                }
+                if let range = model.state.inOutRange {
+                    Text(Timecode.formatDuration(range.duration)).font(Typography.numeric).foregroundStyle(.secondary).fixedSize()
+                        .help("In〜Out の長さ")
+                }
+                Button { model.addClip() } label: { Image(systemName: "plus") }
+                    .glassButton().help("In〜Out をクリップに追加 (A)")
+                    .accessibilityLabel("クリップに追加")
             }
-            HStack(spacing: Spacing.xs) {
-                Button { model.setOutPoint() } label: { markerLabel("Out", color: .outPoint) }.fixedSize().help("Out 点をセット (O)")
-                if withFields { TimecodeField(value: model.state.outPoint, placeholder: "Out") { model.setOutPoint($0) } }
-            }
-            if let range = model.state.inOutRange {
-                Text(Timecode.formatDuration(range.duration)).font(Typography.numeric).foregroundStyle(.secondary).fixedSize()
-                    .help("In〜Out の長さ")
-            }
-            Button { model.addClip() } label: { Image(systemName: "plus") }.help("In〜Out をクリップに追加 (A)")
-                .accessibilityLabel("クリップに追加")
         }
     }
 

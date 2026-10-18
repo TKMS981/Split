@@ -15,7 +15,7 @@ Apple Silicon Mac 専用の動画カット・編集アプリのソース。Pytho
 ```bash
 cd SplitMac
 
-./Scripts/test.sh                       # 全テスト（Swift Testing 155 件）
+./Scripts/test.sh                       # 全テスト（Swift Testing 163 件）
 ./Scripts/build_app.sh                  # dist/Split.app（arm64、ad-hoc 署名、最後に --selftest を実行）
 ./Scripts/build_app.sh --dmg            # dist/Split.dmg も作る
 open dist/Split.app
@@ -53,6 +53,12 @@ Xcode での `xcodebuild build / test / archive`（`project.yml` を `xcodegen g
 文字（SF Pro / 時刻・数値・技術情報は SF Mono）・余白・角丸・意味のある色・共通の部品（見出し・状態のカプセル・空の状態・シートの枠）は
 `Sources/SplitApp/Design.swift` にまとめてある。文字・余白・角丸・意味のある色はここの名前を使う（タイムラインの AppKit 描画も同じ色と文字）。
 部品ごとの寸法（タイムコード欄の幅・アイコンの大きさなど）とクロップ枠の黄色は、各ビューに個別の値として残している。
+
+Liquid Glass（macOS 26 以降）は操作の層だけに使う: ツールバー（システムが自動で適用）・インスペクタのタブ（`.glass`、選択中はアクセント色）・
+書き出しボタン（`.glassProminent`）・In / Out と追加のボタン（`.glass` を `GlassEffectContainer` でまとめる）・プレビューの上の小さな操作
+（空の状態のボタン・クロップの案内）。プレビューの映像とタイムラインには使わない。配布の最低バージョン（macOS 15）は変えず、
+`#available(macOS 26.0, *)` で分けて、それより前は標準のボタンと material にする（`Design.swift` の `controlGlass`・`glassButton`・
+`GlassGroup`・`prominentButton`）。
 
 ### Command Line Tools だけの環境での注意
 

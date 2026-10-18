@@ -71,6 +71,8 @@ final class EditorModel {
     var detectScenes = true { didSet { if detectScenes != oldValue { restartSceneDetection() } } }
     var cropEditing = false
     var inspectorShown = true
+    /// 右側のパネルで開いているタブ（次回の起動でも同じタブを開く）
+    var inspectorTab = InspectorTab.saved { didSet { inspectorTab.save() } }
 
     // MARK: 解析結果
     private(set) var keyframes: [MediaTime] = []
@@ -855,6 +857,13 @@ final class EditorModel {
 
     var exportTargetCount: Int { currentSelection().count }
 
+    /// 書き出しを始められるか（ツールバー・書き出しタブ・メニューのボタンの有効 / 無効）。
+    /// キーフレームの解析が終わる前は方式を正しく決められないので押せない（startExport も同じ条件で止める）。
+    var canStartExport: Bool {
+        _ = documentRevision
+        return hasMedia && exportProgress == nil && keyframesReady
+    }
+
     func currentSelection() -> ExportSelection {
         guard hasMedia else { return ExportSelection(error: L10n.tr("先に動画を読み込んでください。")) }
         if mode == .single {
@@ -1045,4 +1054,42 @@ final class PlaybackStats {
 
 enum AppInfo {
     static let version = (Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String) ?? "2.0.0-dev"
+}
+
+/// 右側のパネルのタブ。
+enum InspectorTab: String, CaseIterable, Identifiable {
+    case clips, export, crop, project
+
+    var id: String { rawValue }
+
+    var title: String {
+        switch self {
+        case .clips: L10n.tr("クリップ")
+        case .export: L10n.tr("書き出し")
+        case .crop: L10n.tr("クロップ")
+        case .project: L10n.tr("プロジェクト")
+        }
+    }
+
+    var systemImage: String {
+        switch self {
+        case .clips: "list.bullet.rectangle"
+        case .export: "square.and.arrow.down"
+        case .crop: "crop"
+        case .project: "doc.text"
+        }
+    }
+
+    static let defaultsKey = "inspectorTab"
+
+    /// 前回開いていたタブ（無ければクリップ）。
+    static func saved(in defaults: UserDefaults = .standard) -> InspectorTab {
+        defaults.string(forKey: defaultsKey).flatMap(InspectorTab.init(rawValue:)) ?? .clips
+    }
+
+    static var saved: InspectorTab { saved() }
+
+    func save(in defaults: UserDefaults = .standard) {
+        defaults.set(rawValue, forKey: Self.defaultsKey)
+    }
 }

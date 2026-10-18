@@ -61,8 +61,13 @@ enum AppLanguage: String, CaseIterable, Identifiable {
 
     /// 利用者が選んだ言語（アプリ単位の設定が無ければ system）。
     static var selected: AppLanguage {
-        guard let domain = Bundle.main.bundleIdentifier,
-              let languages = UserDefaults.standard.persistentDomain(forName: domain)?[key] as? [String],
+        guard let domain = Bundle.main.bundleIdentifier else { return .system }
+        return selected(in: .standard, domain: domain)
+    }
+
+    /// アプリ単位の言語設定（`domain` の永続ドメインにある `AppleLanguages`）から、選んだ言語を読む。
+    static func selected(in defaults: UserDefaults, domain: String) -> AppLanguage {
+        guard let languages = defaults.persistentDomain(forName: domain)?[key] as? [String],
               let first = languages.first else { return .system }
         if first.hasPrefix("ja") { return .japanese }
         if first.hasPrefix("en") { return .english }
@@ -70,11 +75,11 @@ enum AppLanguage: String, CaseIterable, Identifiable {
     }
 
     /// 選んだ言語を保存する（次回の起動から反映）。
-    static func select(_ language: AppLanguage) {
+    static func select(_ language: AppLanguage, in defaults: UserDefaults = .standard) {
         if language == .system {
-            UserDefaults.standard.removeObject(forKey: key)
+            defaults.removeObject(forKey: key)
         } else {
-            UserDefaults.standard.set([language.rawValue], forKey: key)
+            defaults.set([language.rawValue], forKey: key)
         }
     }
 
