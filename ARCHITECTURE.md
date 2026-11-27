@@ -291,6 +291,8 @@ passthrough が実行時に失敗して再エンコードでやり直した場�
 - タイムラインの再描画は、編集状態・解析結果・表示範囲が変わったときだけ（`TimelineRepresentable.updateNSView`）。
 - macOS 27 SDK の `@State` はマクロで、Command Line Tools には展開用プラグインが無い。同じ働きの `@ViewState`
   （`State` を包む DynamicProperty）を使う。
+- `NSView.layout()` の中で `@Observable` の値を書き換えない（SwiftUI がそのレイアウト中に制約の更新を求め、AppKit が
+  例外で止まる）。タイムラインの表示幅は `RunLoop.main.perform` でレイアウトの後に 1 回だけ書く。
 
 ## 11. 計測とテスト
 

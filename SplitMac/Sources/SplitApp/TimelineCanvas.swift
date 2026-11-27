@@ -78,10 +78,28 @@ final class TimelineCanvas: NSView {
 
     override func layout() {
         super.layout()
-        model?.setTimelineWidth(max(1, Double(bounds.width - Self.padding * 2)))
+        scheduleWidthUpdate(max(1, Double(bounds.width - Self.padding * 2)))
         playheadLayer.bounds = CGRect(x: 0, y: 0, width: 2, height: bounds.height - Self.trackTop + 4)
         cutterLayer.bounds = CGRect(x: 0, y: 0, width: 1.5, height: bounds.height - Self.trackTop)
         setPlayhead(model?.position ?? .zero)
+    }
+
+    /// 表示幅をモデルへ伝える。レイアウトの途中で @Observable の値を書き換えると、SwiftUI が同じレイアウトの中で
+    /// 制約の更新を求めて AppKit が例外で止まる（ウィンドウの幅が変わったとき）。レイアウトが終わってから 1 回だけ書く。
+    private var pendingWidth: Double?
+
+    private func scheduleWidthUpdate(_ width: Double) {
+        let alreadyScheduled = pendingWidth != nil
+        pendingWidth = width
+        guard !alreadyScheduled else { return }
+        // 次の実行ループの周回で書く（入れ子の実行ループの中でも動くよう、メインキューではなく RunLoop に積む）
+        RunLoop.main.perform(inModes: [.common]) { [weak self] in
+            MainActor.assumeIsolated {
+                guard let self, let width = self.pendingWidth else { return }
+                self.pendingWidth = nil
+                self.model?.setTimelineWidth(width)
+            }
+        }
     }
 
     override func updateTrackingAreas() {
