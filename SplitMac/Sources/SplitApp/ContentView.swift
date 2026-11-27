@@ -38,10 +38,13 @@ struct ContentView: View {
                     }
                 }
                 Divider()
-                TransportBar(model: model)
-                Divider()
-                TimelineRepresentable(model: model)
-                    .frame(height: TimelineCanvas.preferredHeight)
+                // 再生コントロールとタイムラインは 1 つの編集面（同じ背景、間に線を引かない）
+                VStack(spacing: 0) {
+                    TransportBar(model: model)
+                    TimelineRepresentable(model: model)
+                        .frame(height: TimelineCanvas.preferredHeight)
+                }
+                .background(Color(nsColor: .controlBackgroundColor))
                 Divider()
                 StatusBar(model: model)
             }
@@ -361,16 +364,20 @@ struct StatusBar: View {
     @Bindable var model: EditorModel
 
     var body: some View {
-        HStack(spacing: Spacing.s) {
+        _ = model.documentRevision   // hasMedia（文書）は観測されないので版数で知る
+        return HStack(spacing: Spacing.s) {
             if model.status.isError {
                 Image(systemName: "exclamationmark.triangle.fill").foregroundStyle(Color.failure)
                     .accessibilityHidden(true)
             }
-            Text(model.status.text)
-                .foregroundStyle(model.status.isError ? Color.failure : Color.secondary)
-                .lineLimit(1)
-                .truncationMode(.middle)
-                .help(model.status.text)
+            // 動画を開く前の案内はプレビューに出しているので、ここでは繰り返さない（エラーと読み込み中は出す）
+            if model.hasMedia || model.isLoading || model.status.isError {
+                Text(model.status.text)
+                    .foregroundStyle(model.status.isError ? Color.failure : Color.secondary)
+                    .lineLimit(1)
+                    .truncationMode(.middle)
+                    .help(model.status.text)
+            }
             Spacer(minLength: Spacing.s)
             if let progress = model.exportProgress {
                 ProgressView(value: progress.overall).frame(width: 120).controlSize(.small)

@@ -30,51 +30,22 @@ struct InspectorPanel: View {
     }
 }
 
-/// パネルのタブ。macOS 26 以降は Liquid Glass のボタン（選んでいるタブは強調）、それより前は標準の分段コントロール。
+/// パネルのタブ。システム標準の分段コントロール（macOS 26 以降はシステムが Liquid Glass で描く）。
+/// 選択は標準の表示に任せ、独自の強い色や Glass を重ねない。
 struct InspectorTabBar: View {
     @Binding var selection: InspectorTab
 
     var body: some View {
-        Group {
-            if #available(macOS 26.0, *) {
-                GlassEffectContainer(spacing: Spacing.xs) {
-                    HStack(spacing: Spacing.xs) {
-                        ForEach(InspectorTab.allCases) { tab in glassTab(tab) }
-                    }
-                }
-            } else {
-                Picker("インスペクタのタブ", selection: $selection) {
-                    ForEach(InspectorTab.allCases) { tab in Text(tab.title).tag(tab) }
-                }
-                .pickerStyle(.segmented)
-                .labelsHidden()
+        Picker("インスペクタのタブ", selection: $selection) {
+            ForEach(InspectorTab.allCases) { tab in
+                Text(tab.title).tag(tab)
             }
         }
-        .accessibilityElement(children: .contain)
+        .pickerStyle(.segmented)
+        .labelsHidden()
+        .controlSize(.large)
+        .frame(maxWidth: .infinity)
         .accessibilityLabel("インスペクタのタブ")
-    }
-
-    @available(macOS 26.0, *)
-    @ViewBuilder
-    private func glassTab(_ tab: InspectorTab) -> some View {
-        let button = Button {
-            selection = tab
-        } label: {
-            VStack(spacing: Spacing.xxs) {
-                Image(systemName: tab.systemImage).font(.system(size: 13, weight: .medium))
-                Text(tab.title).font(Typography.caption).lineLimit(1).minimumScaleFactor(0.75)
-            }
-            .frame(maxWidth: .infinity)
-            .padding(.vertical, Spacing.xxs)
-        }
-        .help(tab.title)
-        .accessibilityLabel(tab.title)
-        .accessibilityAddTraits(selection == tab ? .isSelected : [])
-        // 選んでいるタブはアクセント色で色付けする（強調スタイルに替えると余白が変わり文字の大きさがずれるため、同じスタイルで色だけ変える）
-        button
-            .buttonStyle(.glass)
-            .tint(selection == tab ? Color.accentColor : nil)
-            .foregroundStyle(selection == tab ? Color.white : Color.primary)
     }
 }
 

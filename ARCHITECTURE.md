@@ -325,7 +325,7 @@ passthrough が実行時に失敗して再エンコードでやり直した場�
   `UserDefaults` に保存する。幅はウィンドウの 27%（300〜400pt）で、最小のウィンドウ（960pt）でもプレビューに 420pt 以上残す。
 - 書き出しボタンの有効 / 無効は `EditorModel.canStartExport`（動画あり・書き出し中でない・キーフレームの解析済み）に
   まとめ、ツールバー・書き出しタブ・メニューで同じ条件を使う。
-- Liquid Glass（macOS 26 以降）は操作の層だけ: ツールバー・インスペクタのタブ・書き出しボタン・In / Out と追加のボタン・
+- Liquid Glass（macOS 26 以降）は操作の層だけ: ツールバーとインスペクタのタブ（標準の部品。タブは分段コントロール）・書き出しボタン・In / Out と追加のボタン・
   プレビューの上の小さな操作。映像とタイムラインはコンテンツの層として使わない。macOS 15 では標準のボタンと material。
 
 ### 12.1 見た目の定義（`SplitApp/Design.swift`）
@@ -336,6 +336,7 @@ passthrough が実行時に失敗して再エンコードでやり直した場�
 | `AppKitTypography` | タイムライン・時刻表示（AppKit）の同じ階層の `NSFont` |
 | `Spacing` / `Radius` | 余白 2〜28pt、角丸 4 / 8 / 12pt |
 | `Palette` | 意味のある色。In 緑・Out 橙・シーン紫・クリップ黄（対象外は灰）・再生ヘッド赤・カッターピンク・選択はアクセント色・成功 / 警告 / 失敗。タイムライン（AppKit）と SwiftUI で同じ対応 |
+| ウィンドウの背景 | 不透明（システムの標準）。ウィンドウ全体を半透明にする `containerBackground(.ultraThinMaterial, for: .window)` を試したが、ライトモードで波形や対象外のクリップ・インスペクタの文字のコントラストが落ち、デスクトップの内容で見え方が変わるため採用しない |
 | 部品 | `SectionHeader`・`StatusBadge`・`EmptyStateView`・`SheetLayout`・`prominentButton()`（macOS 26 以降は Liquid Glass の強調、それより前は従来の強調） |
 
 色はシステムの意味色を基本にしてライト / ダークの両方で読めるようにし、黒いプレビューの上に出す案内は常に暗い配色で描く。

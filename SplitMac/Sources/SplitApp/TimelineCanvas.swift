@@ -117,9 +117,10 @@ final class TimelineCanvas: NSView {
         NSColor.controlBackgroundColor.setFill()
         bounds.fill()
         guard let model, model.hasMedia, model.duration > .zero else {
-            let text = NSAttributedString(string: L10n.tr("動画が読み込まれていません"),
-                                          attributes: [.foregroundColor: NSColor.secondaryLabelColor, .font: AppKitTypography.placeholder])
-            text.draw(at: NSPoint(x: Self.padding, y: Self.trackTop + 14))
+            // 動画が無いときは空のトラックの枠だけを薄く描く（案内はプレビュー側に 1 か所だけ出す）
+            let empty = CGRect(x: Self.padding, y: Self.trackTop, width: bounds.width - Self.padding * 2, height: Self.trackHeight)
+            NSColor.quaternarySystemFill.setFill()
+            NSBezierPath(roundedRect: empty, xRadius: 4, yRadius: 4).fill()
             return
         }
         let left = Self.padding, right = bounds.width - Self.padding
@@ -201,9 +202,17 @@ final class TimelineCanvas: NSView {
             guard x1 > x0 + 0.5 else { continue }
             let rect = CGRect(x: x0, y: Self.clipsTop, width: max(2, x1 - x0), height: Self.clipsHeight)
             let color = clip.enabled ? Palette.clip : Palette.clipDisabled
-            color.withAlphaComponent(clip.enabled ? 0.85 : 0.45).setFill()
-            let path = NSBezierPath(roundedRect: rect.insetBy(dx: 0.5, dy: 0), xRadius: 4, yRadius: 4)
+            color.withAlphaComponent(clip.enabled ? 0.85 : 0.25).setFill()
+            let path = NSBezierPath(roundedRect: rect.insetBy(dx: 0.5, dy: 0.5), xRadius: 4, yRadius: 4)
             path.fill()
+            if !clip.enabled {
+                // 書き出しの対象外は色だけでなく形でも分かるように、点線の枠にする
+                let outline = path.copy() as! NSBezierPath
+                outline.lineWidth = 1
+                outline.setLineDash([3, 2], count: 2, phase: 0)
+                NSColor.secondaryLabelColor.setStroke()
+                outline.stroke()
+            }
             if clip.id == model.selectedClipID {
                 Palette.selection.setStroke()
                 path.lineWidth = 2
@@ -212,7 +221,7 @@ final class TimelineCanvas: NSView {
             if rect.width > 40, let number = state.index(of: clip.id) {
                 let label = clip.name.isEmpty ? "#\(number + 1)" : clip.name
                 NSAttributedString(string: label, attributes: [.font: AppKitTypography.label,
-                                                               .foregroundColor: NSColor.black.withAlphaComponent(0.75)])
+                                                               .foregroundColor: clip.enabled ? NSColor.black.withAlphaComponent(0.75) : NSColor.secondaryLabelColor])
                     .draw(in: rect.insetBy(dx: 5, dy: 1))
             }
         }

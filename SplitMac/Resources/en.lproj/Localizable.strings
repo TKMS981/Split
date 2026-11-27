@@ -108,7 +108,6 @@
 "プレビューは軽量なプロキシで表示しています。解析・In/Out・書き出しは元の動画を使います。" = "The preview is showing a lightweight proxy. Analysis, In/Out points, and export use the original video.";
 
 /* MARK: - タイムライン */
-"動画が読み込まれていません" = "No video loaded";
 "ここへ移動" = "Move Playhead Here";
 "ここでカット" = "Cut Here";
 "In 点をここに" = "Set In Point Here";

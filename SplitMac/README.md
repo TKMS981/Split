@@ -54,7 +54,7 @@ Xcode での `xcodebuild build / test / archive`（`project.yml` を `xcodegen g
 `Sources/SplitApp/Design.swift` にまとめてある。文字・余白・角丸・意味のある色はここの名前を使う（タイムラインの AppKit 描画も同じ色と文字）。
 部品ごとの寸法（タイムコード欄の幅・アイコンの大きさなど）とクロップ枠の黄色は、各ビューに個別の値として残している。
 
-Liquid Glass（macOS 26 以降）は操作の層だけに使う: ツールバー（システムが自動で適用）・インスペクタのタブ（`.glass`、選択中はアクセント色）・
+Liquid Glass（macOS 26 以降）は操作の層だけに使う: ツールバーとインスペクタのタブ（どちらもシステム標準の部品で、システムが適用）・
 書き出しボタン（`.glassProminent`）・In / Out と追加のボタン（`.glass` を `GlassEffectContainer` でまとめる）・プレビューの上の小さな操作
 （空の状態のボタン・クロップの案内）。プレビューの映像とタイムラインには使わない。配布の最低バージョン（macOS 15）は変えず、
 `#available(macOS 26.0, *)` で分けて、それより前は標準のボタンと material にする（`Design.swift` の `controlGlass`・`glassButton`・
