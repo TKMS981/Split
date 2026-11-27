@@ -477,3 +477,5 @@
 "解像度" = "Resolution";
 "フレームレート" = "Frame Rate";
 "書き出しの対象" = "Included";
+"プロジェクトを保存 (⌘S)" = "Save Project (⌘S)";
+"プレビュー上をドラッグして範囲を指定します（Esc で終了）" = "Drag on the preview to set the area (Esc to finish)";

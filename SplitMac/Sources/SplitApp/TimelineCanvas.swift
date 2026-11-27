@@ -64,6 +64,8 @@ final class TimelineCanvas: NSView {
         cutterLabel.fontSize = AppKitTypography.cutter.pointSize
         cutterLabel.font = AppKitTypography.cutter
         cutterLabel.foregroundColor = Palette.cutter.cgColor
+        cutterLabel.alignmentMode = .center
+        cutterLabel.cornerRadius = 3
         cutterLabel.isHidden = true
         for sublayer in [cutterGhost, cutterLayer, cutterLabel, playheadLayer, playheadKnob] as [CALayer] {
             sublayer.actions = ["position": NSNull(), "bounds": NSNull(), "hidden": NSNull(), "contents": NSNull(), "path": NSNull()]
@@ -163,26 +165,6 @@ final class TimelineCanvas: NSView {
         }
         context.restoreGState()
 
-        // In/Out の範囲
-        let state = model.state
-        if let range = state.inOutRange {
-            let x0 = max(left, x(range.start)), x1 = min(right, x(range.end))
-            if x1 > x0 {
-                NSColor.controlAccentColor.withAlphaComponent(0.25).setFill()
-                CGRect(x: x0, y: Self.trackTop, width: x1 - x0, height: Self.trackHeight).fill()
-            }
-        }
-        for (time, color, direction) in [(state.inPoint, Palette.inPoint, CGFloat(1)), (state.outPoint, Palette.outPoint, CGFloat(-1))] {
-            guard let time, viewport.isVisible(time) else { continue }
-            color.setFill()
-            let px = x(time)
-            CGRect(x: px - 1, y: Self.trackTop - 2, width: 2, height: Self.trackHeight + 4).fill()
-            // 括弧の上下の腕（範囲の内側へ向ける）
-            let arm: CGFloat = 5
-            CGRect(x: direction > 0 ? px - 1 : px + 1 - arm, y: Self.trackTop - 2, width: arm, height: 2).fill()
-            CGRect(x: direction > 0 ? px - 1 : px + 1 - arm, y: Self.trackTop + Self.trackHeight, width: arm, height: 2).fill()
-        }
-
         // ファイルの継ぎ目（破線）
         context.saveGState()
         context.setStrokeColor(NSColor.labelColor.withAlphaComponent(0.6).cgColor)
@@ -195,8 +177,9 @@ final class TimelineCanvas: NSView {
         context.restoreGState()
 
         // シーンの切り替わり
-        context.setStrokeColor(Palette.scene.cgColor)
-        context.setLineWidth(1.5)
+        // 線は細く少し透かす（In/Out の目印より目立たせない。主な目印は上端の三角）
+        context.setStrokeColor(Palette.scene.withAlphaComponent(0.75).cgColor)
+        context.setLineWidth(1)
         let scenePositions = viewport.thinnedPositions(model.scenes, minGap: 2)
         for value in scenePositions {
             context.move(to: CGPoint(x: left + value, y: Self.trackTop))
@@ -213,6 +196,29 @@ final class TimelineCanvas: NSView {
             context.closePath()
         }
         context.fillPath()
+
+        // In/Out の範囲: 範囲の外側を暗くする（サムネイルの色に左右されず、どこが書き出されるかが一目で分かる）。
+        // 目印はシーン線・継ぎ目より後に描き、いちばん上に重ねる
+        let state = model.state
+        if let range = state.inOutRange {
+            let x0 = min(right, max(left, x(range.start))), x1 = max(left, min(right, x(range.end)))
+            context.saveGState()
+            context.clip(to: track)
+            context.setFillColor(NSColor.black.withAlphaComponent(0.45).cgColor)
+            if x0 > left { context.fill(CGRect(x: left, y: Self.trackTop, width: x0 - left, height: Self.trackHeight)) }
+            if x1 < right { context.fill(CGRect(x: x1, y: Self.trackTop, width: right - x1, height: Self.trackHeight)) }
+            context.restoreGState()
+        }
+        for (time, color, direction) in [(state.inPoint, Palette.inPoint, CGFloat(1)), (state.outPoint, Palette.outPoint, CGFloat(-1))] {
+            guard let time, viewport.isVisible(time) else { continue }
+            color.setFill()
+            let px = x(time)
+            CGRect(x: px - 1.5, y: Self.trackTop - 2, width: 3, height: Self.trackHeight + 4).fill()
+            // 括弧の上下の腕（範囲の内側へ向ける）
+            let arm: CGFloat = 6
+            CGRect(x: direction > 0 ? px - 1.5 : px + 1.5 - arm, y: Self.trackTop - 2, width: arm, height: 2.5).fill()
+            CGRect(x: direction > 0 ? px - 1.5 : px + 1.5 - arm, y: Self.trackTop + Self.trackHeight - 0.5, width: arm, height: 2.5).fill()
+        }
 
         // クリップ
         for clip in state.clips {
@@ -463,11 +469,17 @@ final class TimelineCanvas: NSView {
         } else {
             cutterGhost.isHidden = true
         }
-        let text = plan == nil ? L10n.tr("ここでは切れません") : "✂ \(Timecode.format(at))"
+        let text = plan == nil ? L10n.tr("ここでは切れません") : Timecode.format(at)
         cutterLabel.string = text
+        // 目盛りの文字の上に重なるので、不透明な下地を敷いて読めるようにする（外観の切り替えにも追従）
+        effectiveAppearance.performAsCurrentDrawingAppearance {
+            cutterLabel.backgroundColor = NSColor.controlBackgroundColor.cgColor
+            cutterLabel.borderColor = Palette.cutter.withAlphaComponent(0.6).cgColor
+        }
+        cutterLabel.borderWidth = 1
         // 言語で長さが変わるので、文字の幅から決める
-        let width = ceil((text as NSString).size(withAttributes: [.font: AppKitTypography.cutter]).width) + 4
-        cutterLabel.frame = CGRect(x: min(lineX + 4, bounds.width - width), y: 2, width: width, height: 14)
+        let width = ceil((text as NSString).size(withAttributes: [.font: AppKitTypography.cutter]).width) + 10
+        cutterLabel.frame = CGRect(x: min(lineX + 4, bounds.width - width), y: 1, width: width, height: 15)
         cutterLabel.isHidden = false
     }
 }

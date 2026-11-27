@@ -62,16 +62,20 @@ struct CropPanel: View {
                                message: "動画を開くと、書き出す範囲を切り抜けます。")
             } else {
                 Form {
+                    // タブの名前（クロップ）が見出しを兼ねるので、区分の見出しは付けない。
+                    // 主な操作（範囲の指定）を先頭に、説明は下の注記へ回す
                     Section {
-                        Text("プレビュー上をドラッグして、書き出す範囲を指定します。クロップすると再エンコードになります。")
-                            .font(Typography.secondary).foregroundStyle(.secondary)
-                            .fixedSize(horizontal: false, vertical: true)
                         HStack(spacing: Spacing.s) {
-                            Toggle("範囲を指定", isOn: $model.cropEditing).toggleStyle(.button)
+                            Toggle(isOn: $model.cropEditing) {
+                                Label("範囲を指定", systemImage: "crop")
+                            }
+                            .toggleStyle(.button)
+                            .help("プレビュー上をドラッグして範囲を指定します（Esc で終了）")
                             Button("解除") { model.setCrop(nil) }.disabled(model.exportSettings.crop == nil)
                         }
                         LabeledContent("現在の範囲") {
-                            Text(currentArea).font(Typography.numeric).foregroundStyle(.secondary)
+                            Text(currentArea).font(Typography.numeric)
+                                .foregroundStyle(model.exportSettings.hasCrop ? Color.primary : Color.secondary)
                                 .multilineTextAlignment(.trailing)
                         }
                         if model.exportSettings.hasCrop, let reason = model.exportSettings.reencodeReason {
@@ -79,8 +83,10 @@ struct CropPanel: View {
                                 .font(Typography.secondary).foregroundStyle(.secondary)
                                 .fixedSize(horizontal: false, vertical: true)
                         }
-                    } header: {
-                        SectionHeader("クロップ")
+                    } footer: {
+                        Text("プレビュー上をドラッグして、書き出す範囲を指定します。クロップすると再エンコードになります。")
+                            .font(Typography.secondary).foregroundStyle(.secondary)
+                            .fixedSize(horizontal: false, vertical: true)
                     }
                 }
                 .formStyle(.grouped)
@@ -115,17 +121,23 @@ struct ProjectPanel: View {
                                 .foregroundStyle(.secondary)
                                 .help(model.projectURL?.path ?? "")
                         }
+                        // 未保存は小さな点だけを色で示し、文字は他の値と同じ強さにする（警告ではなく状態なので）
                         LabeledContent("状態") {
-                            Label(L10n.tr(model.isDirty ? "未保存の変更あり" : "保存済み"),
-                                  systemImage: model.isDirty ? "circle.fill" : "checkmark.circle")
-                                .foregroundStyle(model.isDirty ? Color.warning : Color.secondary)
+                            HStack(spacing: Spacing.xs) {
+                                Image(systemName: model.isDirty ? "circle.fill" : "checkmark.circle")
+                                    .font(.system(size: model.isDirty ? 7 : 11))
+                                    .foregroundStyle(model.isDirty ? Color.warning : Color.secondary)
+                                    .accessibilityHidden(true)
+                                Text(L10n.tr(model.isDirty ? "未保存の変更あり" : "保存済み"))
+                                    .foregroundStyle(.secondary)
+                            }
                         }
                         HStack(spacing: Spacing.s) {
                             Button("保存") { model.saveProject() }
+                                .help("プロジェクトを保存 (⌘S)")
+                                .disabled(!model.isDirty && model.projectURL != nil)
                             Button("別名で保存…") { model.saveProject(as: true) }
                         }
-                    } header: {
-                        SectionHeader("プロジェクト")
                     }
 
                     Section {
