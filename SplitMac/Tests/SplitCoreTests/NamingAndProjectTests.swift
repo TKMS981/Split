@@ -37,6 +37,13 @@ struct NameTemplateTests {
         #expect(throws: NameTemplate.Failure.invalidFormat) { try NameTemplate.expand("{}", context) }
     }
 
+    @Test func hugeFieldWidthIsRejected() {
+        #expect(NameTemplate.validationError("{stem:99999999}") != nil)
+        #expect(NameTemplate.validationError("{stem:.99999999}") != nil)
+        #expect(NameTemplate.validationError("{index:0255d}") == nil)
+        #expect(NameTemplate.validationError("{index:0256d}") != nil)
+    }
+
     @Test func brokenTemplateFallsBackToDefault() {
         #expect(NameTemplate.render("{oops}", stem: "v", index: 2, clip: clip(0, 1), date: date) == "v_02")
         #expect(NameTemplate.render("{name}", stem: "v", index: 2, clip: clip(0, 1), date: date) == "v_02")  // 空になる
@@ -134,5 +141,41 @@ struct ProjectFileTests {
         let json = #"{"format": 2, "sources": [{"path": "/old/place/a.mp4", "relative": "media/a.mp4"}]}"#
         let file = try ProjectFile.decode(Data(json.utf8), projectURL: directory.appendingPathComponent("p.splitproj"))
         #expect(file.sources.first?.standardizedFileURL.path == source.standardizedFileURL.path)
+    }
+
+    /// 他人から受け取ったプロジェクト: 保存先・切り抜き・テンプレート・相対パスの不正な値を受け付けない。
+    @Test func untrustedProjectValuesAreSanitized() throws {
+        let directory = try temporaryDirectory()
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let json = """
+        {"format": 2, "sources": ["clips/b.mp4", {"path": "relative/c.mp4"}],
+         "export": {"output_dir": "../../Library/LaunchAgents", "crop": [1e300, 0, 0.5, 0.5],
+                    "name_template": "{stem:99999999999}"}}
+        """
+        let projectURL = directory.appendingPathComponent("p.splitproj")
+        let file = try ProjectFile.decode(Data(json.utf8), projectURL: projectURL)
+        #expect(file.outputDirectory == nil)                   // 相対パスの保存先は使わない
+        #expect(file.export.crop == nil)                       // 範囲外の切り抜きは捨てる（Int 変換で落ちない）
+        // 相対パスはカレントディレクトリではなくプロジェクトのフォルダから解決する
+        #expect(file.sources.map(\.path) == [directory.appendingPathComponent("clips/b.mp4").standardizedFileURL.path,
+                                              directory.appendingPathComponent("relative/c.mp4").standardizedFileURL.path])
+        // 巨大な幅の書式は展開せず既定の名前へ戻る
+        let name = NameTemplate.render(file.export.nameTemplate, stem: "a", index: 1, clip: Clip(range: TimeRange(seconds: 0, 1)))
+        #expect(name == "a_01")
+
+        let missing = #"{"format": 2, "export": {"output_dir": "/nowhere/at/all"}}"#
+        #expect(try ProjectFile.decode(Data(missing.utf8), projectURL: projectURL).outputDirectory == nil)
+        let existing = #"{"format": 2, "export": {"output_dir": "\#(directory.path)"}}"#
+        #expect(try ProjectFile.decode(Data(existing.utf8), projectURL: projectURL).outputDirectory?.path
+                == directory.standardizedFileURL.path)
+    }
+
+    @Test func cropValidation() {
+        #expect(ProjectFile.validCrop(.init(x: 0.1, y: 0.1, width: 0.5, height: 0.5)) != nil)
+        #expect(ProjectFile.validCrop(.init(x: 0, y: 0, width: 1, height: 1)) != nil)
+        #expect(ProjectFile.validCrop(.init(x: 0.6, y: 0, width: 0.6, height: 0.5)) == nil)
+        #expect(ProjectFile.validCrop(.init(x: -0.1, y: 0, width: 0.5, height: 0.5)) == nil)
+        #expect(ProjectFile.validCrop(.init(x: 0, y: 0, width: 0, height: 0.5)) == nil)
+        #expect(ProjectFile.validCrop(.init(x: .nan, y: 0, width: 0.5, height: 0.5)) == nil)
     }
 }

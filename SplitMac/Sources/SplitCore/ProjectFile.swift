@@ -101,8 +101,15 @@ public struct ProjectFile: Sendable, Equatable {
 
     // MARK: - 読み込み
 
+    /// これより大きいファイルはプロジェクトとして読まない（誤って動画などを開いたときにメモリを使い切らない）。
+    public static let maxFileSize = 32 << 20
+    /// 名前テンプレートの最大長（ファイル名は 255 バイトまでなので十分）。
+    static let maxTemplateLength = 1024
+
     public static func read(from url: URL) throws -> ProjectFile {
-        try decode(Data(contentsOf: url), projectURL: url)
+        let size = (try? url.resourceValues(forKeys: [.fileSizeKey]).fileSize) ?? 0
+        guard size <= maxFileSize else { throw Failure.malformed }
+        return try decode(Data(contentsOf: url), projectURL: url)
     }
 
     public static func decode(_ data: Data, projectURL: URL?) throws -> ProjectFile {
@@ -135,7 +142,9 @@ public struct ProjectFile: Sendable, Equatable {
         file.position = time(edit, flicks: "position_flicks", seconds: "position") ?? .zero
 
         let export = payload["export"] as? [String: Any] ?? [:]
-        if let dir = export["output_dir"] as? String, !dir.isEmpty { file.outputDirectory = URL(fileURLWithPath: dir) }
+        // 保存先は他人から受け取ったプロジェクトでも勝手な場所へ書かないよう、実在する絶対パスのフォルダだけを使う
+        // （相対パス・存在しない場所は無視して「元の動画と同じフォルダ」に戻す）
+        if let dir = export["output_dir"] as? String { file.outputDirectory = existingDirectory(dir) }
         var settings = ExportSettings()
         settings.container = (export["container"] as? String).flatMap(ExportSettings.Container.init(rawValue:)) ?? .sameAsSource
         settings.audioMode = (export["audio_mode"] as? String).flatMap(ExportSettings.AudioMode.init(rawValue:)) ?? .both
@@ -144,12 +153,12 @@ public struct ProjectFile: Sendable, Equatable {
         settings.cutAccuracy = (export["cut_accuracy"] as? String).flatMap(ExportSettings.CutAccuracy.init(rawValue:)) ?? .roundToKeyframe
         settings.codec = (export["codec"] as? String).flatMap(ExportSettings.VideoCodec.init(rawValue:)) ?? .h264
         let template = (export["name_template"] as? String) ?? ""
-        settings.nameTemplate = template.isEmpty ? NameTemplate.defaultTemplate : template
+        settings.nameTemplate = template.isEmpty || template.count > maxTemplateLength ? NameTemplate.defaultTemplate : template
         settings.mergeClips = (export["merge_clips"] as? Bool) ?? false
         if let crop = export["crop"] as? [Any], crop.count == 4 {
             let values = crop.compactMap(double)
             if values.count == 4 {
-                settings.crop = ExportSettings.CropRatio(x: values[0], y: values[1], width: values[2], height: values[3])
+                settings.crop = validCrop(ExportSettings.CropRatio(x: values[0], y: values[1], width: values[2], height: values[3]))
             }
         }
         file.export = settings
@@ -177,17 +186,45 @@ public struct ProjectFile: Sendable, Equatable {
 
     // MARK: - 小道具
 
+    /// 元ファイルの場所。絶対パスはそのまま、相対パス（旧版の文字列形式を含む）はプロジェクトのフォルダから解決する。
+    /// カレントディレクトリ（アプリの起動場所で変わる）を基準にはしない。
     private static func resolve(_ entry: Any, baseDirectory: URL?) -> URL? {
-        if let path = entry as? String { return path.isEmpty ? nil : URL(fileURLWithPath: path) }
+        if let path = entry as? String { return localURL(path, baseDirectory: baseDirectory) }
         guard let dict = entry as? [String: Any] else { return nil }
-        let absolute = (dict["path"] as? String).map { URL(fileURLWithPath: $0) }
+        let absolute = (dict["path"] as? String).flatMap { localURL($0, baseDirectory: baseDirectory) }
         if let absolute, FileManager.default.fileExists(atPath: absolute.path) { return absolute }
         // 絶対パスが見つからなければ、プロジェクトからの相対パスで探す（フォルダごと移動したとき）
-        if let relative = dict["relative"] as? String, let baseDirectory {
+        if let relative = dict["relative"] as? String, !relative.hasPrefix("/"), let baseDirectory {
             let candidate = baseDirectory.appendingPathComponent(relative).standardizedFileURL
             if FileManager.default.fileExists(atPath: candidate.path) { return candidate }
         }
         return absolute
+    }
+
+    private static func localURL(_ path: String, baseDirectory: URL?) -> URL? {
+        guard !path.isEmpty, !path.contains("\0") else { return nil }
+        if path.hasPrefix("/") { return URL(fileURLWithPath: path).standardizedFileURL }
+        if path.hasPrefix("~/") { return URL(fileURLWithPath: (path as NSString).expandingTildeInPath).standardizedFileURL }
+        guard let baseDirectory else { return nil }
+        return baseDirectory.appendingPathComponent(path).standardizedFileURL
+    }
+
+    static func existingDirectory(_ path: String) -> URL? {
+        guard path.hasPrefix("/"), !path.contains("\0") else { return nil }
+        let url = URL(fileURLWithPath: path, isDirectory: true).standardizedFileURL
+        var isDirectory: ObjCBool = false
+        guard FileManager.default.fileExists(atPath: url.path, isDirectory: &isDirectory), isDirectory.boolValue else { return nil }
+        return url
+    }
+
+    /// 切り抜きは 0〜1 の割合で、面積があり、枠からはみ出さないものだけを受け付ける
+    /// （巨大な値や NaN はピクセル換算の Int 変換で落ちるため）。
+    static func validCrop(_ crop: ExportSettings.CropRatio) -> ExportSettings.CropRatio? {
+        let values = [crop.x, crop.y, crop.width, crop.height]
+        guard values.allSatisfy({ $0.isFinite && $0 >= 0 && $0 <= 1 }),
+              crop.width > 0, crop.height > 0,
+              crop.x + crop.width <= 1 + 1e-6, crop.y + crop.height <= 1 + 1e-6 else { return nil }
+        return crop
     }
 
     private static func relativePath(_ url: URL, from base: URL) -> String? {

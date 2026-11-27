@@ -62,4 +62,50 @@ struct FFmpegPathTests {
         let exported = try await FFmpegTool.probe(item.destination)
         #expect(abs(exported.duration.seconds - 1.0) < 0.1)
     }
+
+    /// 2 本の素材をまたぐクリップ: 区間ごとに切り出し、concat demuxer の一覧（ローカルファイル限定）で繋ぐ。
+    /// 保存先のフォルダ名に引用符が入っていても一覧が壊れない。
+    @Test func joinsSegmentsAcrossFilesWithConcat() async throws {
+        guard let url = try await mkv() else { return }
+        let info = try await FFmpegTool.probe(url)
+        let keyframes = try await FFmpegTool.keyframes(url)
+        let probed = ProbedMedia(url: url, info: info, asset: nil, video: nil, fingerprint: SourceFingerprint.read(url))
+        let first = MediaAsset(url: url, info: info), second = MediaAsset(url: url, info: info)
+        let engine = ExportEngine(sources: [first.id: .init(probed: probed, keyframes: keyframes),
+                                            second.id: .init(probed: probed, keyframes: keyframes)], settings: ExportSettings())
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent("split-mkv-it's \(UUID())")
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let outputs = ExportPlanner.plan(selection: ExportSelection(clips: [Clip(range: TimeRange(seconds: 1.5, 2.5))]),
+                                         timeline: Timeline(assets: [first, second]), stem: "join", sourceExtension: ".mkv",
+                                         outputDirectory: directory, settings: ExportSettings())
+        #expect(outputs.first?.segments.count == 2)
+        var summary: ExportSummary?
+        for await event in engine.run(engine.decide(outputs)) { if case .completed(let result) = event { summary = result } }
+        let item = try #require(summary?.items.first)
+        #expect(item.ok, "\(item.error ?? "")")
+        let exported = try await FFmpegTool.probe(item.destination)
+        #expect(abs(exported.duration.seconds - 1.0) < 0.15)
+    }
+}
+
+/// FFmpeg へ渡す引数（FFmpeg が無くても確かめられる部分）。
+@Suite("FFmpeg の引数")
+struct FFmpegArgumentTests {
+    @Test func filePathsCannotBeReadAsOptionsOrProtocols() {
+        for name in ["-y.mp4", "http:evil.mp4", "concat:a|b.mp4", "subfile,,start,0,end,0,,:x.mp4"] {
+            let url = URL(fileURLWithPath: "/tmp/dir/\(name)")
+            #expect(FFmpegTool.fileArgument(url) == "file:/tmp/dir/\(name)")
+            #expect(FFmpegTool.inputArguments(url) == ["-protocol_whitelist", "file", "-i", "file:/tmp/dir/\(name)"])
+        }
+    }
+
+    @Test func concatListQuoting() throws {
+        #expect(try FFmpegExport.concatQuoted("/tmp/it's.mp4") == "/tmp/it'\\''s.mp4")
+        #expect(throws: (any Error).self) { try FFmpegExport.concatQuoted("/tmp/a\nfile '/etc/passwd") }
+    }
+
+    @Test func locateIgnoresUnknownToolsAndRelativePaths() {
+        #expect(FFmpegTool.locate("sh") == nil)
+        if let found = FFmpegTool.locate() { #expect(found.path.hasPrefix("/")) }
+    }
 }

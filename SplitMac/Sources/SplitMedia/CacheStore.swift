@@ -50,8 +50,9 @@ public final class CacheStore: @unchecked Sendable {
     }
 
     public static let shared: CacheStore = {
-        if let override = ProcessInfo.processInfo.environment["SPLIT_CACHE_DIR"], !override.isEmpty {
-            return CacheStore(root: URL(fileURLWithPath: override))
+        // 上書きは絶対パスだけ（相対パスだとカレントディレクトリ次第で別の場所を消しうる）
+        if let override = ProcessInfo.processInfo.environment["SPLIT_CACHE_DIR"], override.hasPrefix("/") {
+            return CacheStore(root: URL(fileURLWithPath: override, isDirectory: true).standardizedFileURL)
         }
         let base = FileManager.default.urls(for: .cachesDirectory, in: .userDomainMask).first
             ?? FileManager.default.temporaryDirectory
@@ -71,8 +72,13 @@ public final class CacheStore: @unchecked Sendable {
         var resolved: [Kind: Int64] = [:]
         for kind in Kind.allCases { resolved[kind] = limits[kind] ?? kind.defaultLimit }
         self.limits = resolved
+        // 他のユーザーから読めない・置けないようにする（SPLIT_CACHE_DIR を共有の場所へ向けた場合も、
+        // 映像の中身が見えたり、偽のキャッシュやシンボリックリンクを置かれたりしない）
+        let owner: [FileAttributeKey: Any] = [.posixPermissions: 0o700]
+        try? FileManager.default.createDirectory(at: root, withIntermediateDirectories: true, attributes: owner)
+        try? FileManager.default.setAttributes(owner, ofItemAtPath: root.path)
         for kind in Kind.allCases {
-            try? FileManager.default.createDirectory(at: directory(kind), withIntermediateDirectories: true)
+            try? FileManager.default.createDirectory(at: directory(kind), withIntermediateDirectories: true, attributes: owner)
         }
     }
 
@@ -112,14 +118,29 @@ public final class CacheStore: @unchecked Sendable {
     }
 
     public func fileURL(_ kind: Kind, key: String) -> URL {
-        directory(kind).appendingPathComponent("\(key).\(kind.fileExtension)")
+        directory(kind).appendingPathComponent("\(Self.safeKey(key)).\(kind.fileExtension)")
+    }
+
+    /// キーはファイル名の一部になる。`key(_:sources:)` が作る 64 桁の 16 進以外（`../` や `/` を含むもの等）は
+    /// そのまま使わず SHA-256 にして、キャッシュのフォルダの外を指せないようにする。
+    static func safeKey(_ key: String) -> String {
+        if isValidKey(key) { return key }
+        return SHA256.hash(data: Data(key.utf8)).map { String(format: "%02x", $0) }.joined()
+    }
+
+    static func isValidKey(_ key: String) -> Bool {
+        key.utf8.count == 64 && key.utf8.allSatisfy { (48...57).contains($0) || (97...102).contains($0) }
     }
 
     // MARK: - 使用中の印
 
-    public func retain(_ key: String) { lock.withLock { retained[key, default: 0] += 1 } }
+    public func retain(_ key: String) {
+        let key = Self.safeKey(key)
+        lock.withLock { retained[key, default: 0] += 1 }
+    }
 
     public func release(_ key: String) {
+        let key = Self.safeKey(key)
         lock.withLock {
             guard let count = retained[key] else { return }
             if count <= 1 { retained.removeValue(forKey: key) } else { retained[key] = count - 1 }
@@ -189,7 +210,7 @@ public final class CacheStore: @unchecked Sendable {
 
     /// 作りかけを書く一時ファイルの場所（完成したら `commit`）。
     public func partialFile(_ kind: Kind, key: String) -> URL {
-        let url = directory(kind).appendingPathComponent("\(key).partial-\(UUID().uuidString.prefix(8)).\(kind.fileExtension)")
+        let url = directory(kind).appendingPathComponent("\(Self.safeKey(key)).partial-\(UUID().uuidString.prefix(8)).\(kind.fileExtension)")
         lock.withLock { _ = activePartials.insert(url) }
         return url
     }

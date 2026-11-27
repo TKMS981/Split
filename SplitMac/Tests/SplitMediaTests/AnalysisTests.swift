@@ -70,6 +70,21 @@ struct ProbeAndIndexTests {
 
 @Suite("キャッシュ")
 struct CacheStoreTests {
+    @Test func keysCannotEscapeTheCacheFolder() {
+        let cache = temporaryCache()
+        defer { try? FileManager.default.removeItem(at: cache.root) }
+        for key in ["../../evil", "/etc/passwd", "a/b", "..", String(repeating: "A", count: 64)] {
+            let url = cache.fileURL(.proxy, key: key)
+            #expect(url.deletingLastPathComponent().standardizedFileURL == cache.directory(.proxy).standardizedFileURL)
+            #expect(CacheStore.isValidKey(url.deletingPathExtension().lastPathComponent))
+        }
+        let valid = String(repeating: "0123456789abcdef", count: 4)
+        #expect(cache.fileURL(.proxy, key: valid).lastPathComponent == valid + ".mp4")
+        // フォルダは本人だけが読み書きできる
+        let permissions = (try? FileManager.default.attributesOfItem(atPath: cache.root.path)[.posixPermissions]) as? Int
+        #expect(permissions == 0o700)
+    }
+
     func source() throws -> URL {
         let url = FileManager.default.temporaryDirectory.appendingPathComponent("src-\(UUID()).bin")
         try Data(repeating: 1, count: 1000).write(to: url)

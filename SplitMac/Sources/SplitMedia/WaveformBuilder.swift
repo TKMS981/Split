@@ -117,8 +117,8 @@ public enum WaveformBuilder {
         let temp = FileManager.default.temporaryDirectory.appendingPathComponent("split-wave-\(UUID().uuidString).f32")
         defer { try? FileManager.default.removeItem(at: temp) }
         do {
-            try await FFmpegTool.run(["-y", "-i", url.path, "-vn", "-sn", "-dn", "-map", "0:a:0", "-ac", "1",
-                                      "-ar", String(Int(sampleRate)), "-f", "f32le", temp.path])
+            try await FFmpegTool.run(["-y"] + FFmpegTool.inputArguments(url) + ["-vn", "-sn", "-dn", "-map", "0:a:0", "-ac", "1",
+                                      "-ar", String(Int(sampleRate)), "-f", "f32le", FFmpegTool.fileArgument(temp)])
         } catch is CancellationError {
             throw CancellationError()
         } catch {

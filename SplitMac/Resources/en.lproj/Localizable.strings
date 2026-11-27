@@ -372,6 +372,7 @@
 "ffmpeg が見つかりません（この形式の処理には ffmpeg が必要です）" = "ffmpeg not found (this format requires ffmpeg)";
 "ffmpeg が失敗しました (code %@): %@" = "ffmpeg failed (code %@): %@";
 "ffmpeg が応答しなくなったため中止しました" = "Stopped because ffmpeg stopped responding";
+"一時ファイルのパスに改行が含まれています" = "The temporary file path contains a line break";
 "映像トラックがありません" = "No video track";
 "プロキシを書き出せませんでした: %@" = "Couldn't write the proxy: %@";
 "プロキシの尺が元と合わないため使いません" = "Proxy not used because its duration doesn't match the original";

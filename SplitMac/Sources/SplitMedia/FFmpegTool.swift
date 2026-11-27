@@ -26,7 +26,9 @@ public enum FFmpegTool {
     private static let logger = Logger(subsystem: "app.split", category: "ffmpeg")
 
     /// 実行ファイルを探す（SPLIT_FFMPEG → アプリ同梱 → Homebrew → /usr/local → PATH）。
+    /// 絶対パスの通常ファイルだけを候補にする（PATH の `.` や相対パスでカレントディレクトリの偽物を拾わない）。
     public static func locate(_ name: String = "ffmpeg") -> URL? {
+        guard name == "ffmpeg" || name == "ffprobe" else { return nil }
         let environment = ProcessInfo.processInfo.environment
         let override = name == "ffmpeg" ? environment["SPLIT_FFMPEG"] : environment["SPLIT_FFPROBE"]
         var candidates: [String] = []
@@ -34,7 +36,26 @@ public enum FFmpegTool {
         if let bundled = Bundle.main.resourceURL?.appendingPathComponent("bin/\(name)").path { candidates.append(bundled) }
         candidates += ["/opt/homebrew/bin/\(name)", "/usr/local/bin/\(name)"]
         for directory in (environment["PATH"] ?? "").split(separator: ":") { candidates.append("\(directory)/\(name)") }
-        return candidates.lazy.map { URL(fileURLWithPath: $0) }.first { FileManager.default.isExecutableFile(atPath: $0.path) }
+        return candidates.lazy
+            .filter { $0.hasPrefix("/") }
+            .map { URL(fileURLWithPath: $0).standardizedFileURL }
+            .first { url in
+                var isDirectory: ObjCBool = false
+                return FileManager.default.fileExists(atPath: url.path, isDirectory: &isDirectory) && !isDirectory.boolValue
+                    && FileManager.default.isExecutableFile(atPath: url.path)
+            }
+    }
+
+    /// ffmpeg / ffprobe へ渡すファイルの引数。`file:` を付けて、名前が `-` で始まる・`http:` などの
+    /// プロトコル名に見える・`|` を含むといった場合にもオプションや別のプロトコルとして解釈させない。
+    public static func fileArgument(_ url: URL) -> String {
+        "file:" + url.standardizedFileURL.path
+    }
+
+    /// 入力の引数。読めるのはローカルファイルだけに限る（細工した素材の中の HLS / concat 等の参照から
+    /// ネットワークや別プロトコルを開かせない）。
+    public static func inputArguments(_ url: URL) -> [String] {
+        ["-protocol_whitelist", "file", "-i", fileArgument(url)]
     }
 
     public static var isAvailable: Bool { locate() != nil }
@@ -135,7 +156,7 @@ public enum FFmpegTool {
 
     /// AVFoundation で開けない素材の情報。
     public static func probe(_ url: URL) async throws -> MediaInfo {
-        let json = try await run(["-v", "error", "-print_format", "json", "-show_format", "-show_streams", url.path],
+        let json = try await run(["-v", "error", "-print_format", "json", "-show_format", "-show_streams"] + inputArguments(url),
                                  executable: "ffprobe")
         guard let root = try JSONSerialization.jsonObject(with: Data(json.utf8)) as? [String: Any] else {
             throw MediaProbeError.unreadable(url.lastPathComponent)
@@ -168,7 +189,7 @@ public enum FFmpegTool {
     /// キーフレームの時刻（パケットのフラグから。デコードしない）。
     public static func keyframes(_ url: URL) async throws -> [MediaTime] {
         let output = try await run(["-v", "error", "-select_streams", "v:0", "-show_entries", "packet=pts_time,flags",
-                                    "-of", "csv=print_section=0", url.path], executable: "ffprobe", stallTimeout: 30)
+                                    "-of", "csv=print_section=0"] + inputArguments(url), executable: "ffprobe", stallTimeout: 30)
         var times: [MediaTime] = []
         for line in output.split(separator: "\n") {
             let fields = line.split(separator: ",")
@@ -184,10 +205,10 @@ public enum FFmpegTool {
         let height = info.height > 0 ? info.height : ProxyService.maxHeight
         let size = ProxyService.proxySize(width: width, height: height)
         let gop = max(1, Int(((info.frameRate?.fps ?? 30) * ProxyService.gopSeconds).rounded(.down)))
-        try await run(["-y", "-i", source.path, "-map", "0:v:0", "-an", "-sn", "-dn",
+        try await run(["-y"] + inputArguments(source) + ["-map", "0:v:0", "-an", "-sn", "-dn",
                        "-vf", "scale=\(size.width):\(size.height):flags=bilinear,format=yuv420p",
                        "-c:v", "h264_videotoolbox", "-g", "\(gop)", "-bf", "0", "-b:v", "6M",
-                       "-movflags", "+faststart", "-f", "mp4", output.path],
+                       "-movflags", "+faststart", "-f", "mp4", fileArgument(output)],
                       duration: info.duration, progress: progress)
     }
 }

@@ -6,7 +6,7 @@ enum FFmpegExport {
     /// AVFoundation が作った中間ファイル（MOV / WAV）を目的の形式へ変換する。
     static func convert(_ source: URL, to destination: URL, settings: ExportSettings, passthrough: Bool, duration: MediaTime,
                         progress: @escaping @Sendable (Double) -> Void) async throws {
-        var arguments = ["-y", "-i", source.path]
+        var arguments = ["-y"] + FFmpegTool.inputArguments(source)
         switch destination.pathExtension.lowercased() {
         case "mp3":
             arguments += ["-vn", "-c:a", "libmp3lame", "-q:a", "2"]
@@ -17,7 +17,7 @@ enum FFmpegExport {
             // MKV: 中間ファイルの中身（無劣化なら元のまま、再エンコードならその結果）を入れ替えるだけ
             arguments += ["-map", "0", "-c", "copy"]
         }
-        arguments.append(destination.path)
+        arguments.append(FFmpegTool.fileArgument(destination))
         try await FFmpegTool.run(arguments, duration: duration, progress: progress)
     }
 
@@ -31,13 +31,15 @@ enum FFmpegExport {
         let total = segments.reduce(MediaTime.zero) { $0 + $1.actualRange.duration }
         func cutArguments(_ segment: SegmentDecision, output: URL) -> [String] {
             guard let source = sources[segment.source.assetID] else { return [] }
-            var arguments = ["-y", "-ss", String(format: "%.6f", segment.actualRange.start.seconds), "-i", source.probed.url.path,
-                             "-t", String(format: "%.6f", segment.actualRange.duration.seconds), "-map", "0:v:0?"]
+            var arguments = ["-y", "-ss", String(format: "%.6f", segment.actualRange.start.seconds)]
+                + FFmpegTool.inputArguments(source.probed.url)
+                + ["-t", String(format: "%.6f", segment.actualRange.duration.seconds), "-map", "0:v:0?"]
             if settings.audioMode == .videoOnly { arguments += ["-an"] } else { arguments += ["-map", "0:a?"] }
             arguments += ["-sn", "-dn"]
             if settings.audioMode.isAudioOnly {
-                arguments = ["-y", "-ss", String(format: "%.6f", segment.actualRange.start.seconds), "-i", source.probed.url.path,
-                             "-t", String(format: "%.6f", segment.actualRange.duration.seconds), "-vn", "-map", "0:a:0?"]
+                arguments = ["-y", "-ss", String(format: "%.6f", segment.actualRange.start.seconds)]
+                    + FFmpegTool.inputArguments(source.probed.url)
+                    + ["-t", String(format: "%.6f", segment.actualRange.duration.seconds), "-vn", "-map", "0:a:0?"]
                 switch settings.audioMode {
                 case .audioMP3: arguments += ["-c:a", "libmp3lame", "-q:a", "2"]
                 case .audioWAV: arguments += ["-c:a", "pcm_s16le"]
@@ -67,7 +69,7 @@ enum FFmpegExport {
                 }
             }
             if ["mp4", "mov", "m4v"].contains(output.pathExtension.lowercased()) { arguments += ["-movflags", "+faststart"] }
-            arguments.append(output.path)
+            arguments.append(FFmpegTool.fileArgument(output))
             return arguments
         }
 
@@ -90,9 +92,20 @@ enum FFmpegExport {
             done += segment.actualRange.duration
         }
         let list = directory.appendingPathComponent("segments.txt")
-        let text = pieces.map { "file '\($0.path.replacingOccurrences(of: "'", with: "'\\''"))'" }.joined(separator: "\n")
+        // 一覧の各行は自分で作った一時ファイル（seg_0000.拡張子）だけ。引用符と改行を含めない
+        let text = try pieces.map { "file '\(try Self.concatQuoted($0.path))'" }.joined(separator: "\n")
         try text.write(to: list, atomically: true, encoding: .utf8)
-        try await FFmpegTool.run(["-y", "-f", "concat", "-safe", "0", "-i", list.path, "-c", "copy", destination.path], duration: total)
+        try await FFmpegTool.run(["-y", "-f", "concat", "-safe", "0"] + FFmpegTool.inputArguments(list)
+                                 + ["-c", "copy", FFmpegTool.fileArgument(destination)], duration: total)
         return passthrough ? "" : "FFmpeg"
+    }
+
+    /// concat demuxer の一覧に書くパス（単引用符の中身）。`'` は閉じて \' で入れる。
+    /// 改行は 1 行 1 指示の一覧では書けない（別の指示を差し込めてしまう）ので拒む。
+    static func concatQuoted(_ path: String) throws -> String {
+        guard !path.contains(where: { $0.isNewline }) else {
+            throw FFmpegTool.Failure.failed(-1, L10n.tr("一時ファイルのパスに改行が含まれています"))
+        }
+        return path.replacingOccurrences(of: "'", with: "'\\''")
     }
 }

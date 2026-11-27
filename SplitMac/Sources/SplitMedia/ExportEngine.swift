@@ -147,7 +147,7 @@ public final class ExportEngine: @unchecked Sendable {
                         continuation.yield(event)
                     }
                     if Task.isCancelled {
-                        try? FileManager.default.removeItem(at: decision.output.destination)
+                        Self.removeOutput(decision.output.destination)
                         summary.cancelled = true
                         break
                     }
@@ -176,7 +176,7 @@ public final class ExportEngine: @unchecked Sendable {
                 throw Failure.destination(L10n.tr("保存先のフォルダに書き込めません（アクセス権を確認してください）: %@",
                                                   output.destination.deletingLastPathComponent().path))
             }
-            try? FileManager.default.removeItem(at: output.destination)
+            Self.removeOutput(output.destination)
             do {
                 encoder = try await produce(decision, method: method, progress: progress) { reason in
                     note(.encoderFallback(index: index, reason: reason))
@@ -190,7 +190,7 @@ public final class ExportEngine: @unchecked Sendable {
                 method = .reencode(reason: L10n.tr("無劣化コピーに失敗したため"))
                 var retry = decision
                 retry.segments = decision.segments.map { SegmentDecision(source: $0.source, method: method, actualRange: $0.source.range) }
-                try? FileManager.default.removeItem(at: output.destination)
+                Self.removeOutput(output.destination)
                 encoder = try await produce(retry, method: method, progress: progress) { reason in
                     note(.encoderFallback(index: index, reason: reason))
                 }
@@ -199,7 +199,7 @@ public final class ExportEngine: @unchecked Sendable {
             progress(1)
             return ExportItemResult(filename: output.filename, destination: output.destination, method: method, encoder: encoder, error: nil)
         } catch {
-            try? FileManager.default.removeItem(at: output.destination)
+            Self.removeOutput(output.destination)
             let message = Task.isCancelled ? L10n.tr("中止しました") : error.localizedDescription
             return ExportItemResult(filename: output.filename, destination: output.destination, method: method, encoder: encoder, error: message)
         }
@@ -220,6 +220,13 @@ public final class ExportEngine: @unchecked Sendable {
         if case Failure.destination = error { return true }
         if case Failure.writer(let message) = error, message.contains("保存先") { return true }  // l10n-ignore: 判定用（表示しない）
         return false
+    }
+
+    /// 書き出し先の古いファイル・作りかけを消す。フォルダは消さない（同じ名前のフォルダがあっても中身ごと消さない）。
+    static func removeOutput(_ url: URL) {
+        guard let type = try? FileManager.default.attributesOfItem(atPath: url.path)[.type] as? FileAttributeType,
+              type != .typeDirectory else { return }
+        try? FileManager.default.removeItem(at: url)
     }
 
     static func written(_ url: URL) -> Bool {

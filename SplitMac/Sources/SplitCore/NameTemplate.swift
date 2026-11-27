@@ -6,6 +6,8 @@ import Foundation
 /// `[[fill]align][0][width][.precision][type]` の書式指定）。
 public enum NameTemplate {
     public static let defaultTemplate = "{stem}_{index:02d}"
+    /// 書式の幅・精度の上限
+    static let maxFieldWidth = 255
     public static let mergeSuffix = "_merged"
 
     /// (変数, 説明, 例)
@@ -114,12 +116,14 @@ public enum NameTemplate {
             chars.removeFirst()
             var text = ""
             while let first = chars.first, first.isASCII, first.isNumber { text.append(first); chars.removeFirst() }
-            guard let parsed = Int(text) else { throw .invalidFormat }
+            guard text.count <= 3, let parsed = Int(text) else { throw .invalidFormat }
             precision = parsed
         }
         let type: Character? = chars.first
         if chars.count > 1 { throw .invalidFormat }
-        let width = Int(widthText) ?? 0
+        // 幅と精度はファイル名の上限（255）までに限る（{stem:99999999} のような指定で巨大な文字列を作らない）
+        guard widthText.count <= 3, let width = widthText.isEmpty ? 0 : Int(widthText), width <= maxFieldWidth,
+              (precision ?? 0) <= maxFieldWidth else { throw .invalidFormat }
 
         var body: String
         var defaultAlign: Character
