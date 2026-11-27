@@ -1053,7 +1053,7 @@ final class PlaybackStats {
 }
 
 enum AppInfo {
-    static let version = (Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String) ?? "2.0.0-dev"
+    static let version = (Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String) ?? "2.1.0-dev"
 }
 
 /// 右側のパネルのタブ。

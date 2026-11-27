@@ -15,7 +15,7 @@ Apple Silicon Mac 専用の動画カット・編集アプリのソース。Pytho
 ```bash
 cd SplitMac
 
-./Scripts/test.sh                       # 全テスト（Swift Testing 163 件）
+./Scripts/test.sh                       # 全テスト（Swift Testing 171 件）
 ./Scripts/build_app.sh                  # dist/Split.app（arm64、ad-hoc 署名、最後に --selftest を実行）
 ./Scripts/build_app.sh --dmg            # dist/Split.dmg も作る
 open dist/Split.app
