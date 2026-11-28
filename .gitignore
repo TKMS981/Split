@@ -12,3 +12,7 @@ build/
 .vscode/
 .idea/
 *.swp
+
+# spec/tools（ベクタの生成）
+__pycache__/
+*.pyc

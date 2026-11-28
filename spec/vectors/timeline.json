@@ -1,0 +1,144 @@
+{
+ "schema": 1,
+ "title": "連結タイムラインから元ファイルの区間への割り戻し",
+ "spec": "spec/SPEC-CORE.md §6.1",
+ "generated_by": "spec/tools/gen_vectors.py",
+ "units": "時刻はすべて flicks（1 秒 = 705600000）の整数",
+ "cases": [
+  {
+   "durations": [
+    7056000000
+   ],
+   "start": 1411200000,
+   "end": 3528000000,
+   "expected": [
+    {
+     "part": 0,
+     "start": 1411200000,
+     "end": 3528000000,
+     "timeline_start": 1411200000
+    }
+   ]
+  },
+  {
+   "durations": [
+    7056000000,
+    7056000000
+   ],
+   "start": 5644800000,
+   "end": 9878400000,
+   "expected": [
+    {
+     "part": 0,
+     "start": 5644800000,
+     "end": 7056000000,
+     "timeline_start": 5644800000
+    },
+    {
+     "part": 1,
+     "start": 0,
+     "end": 2822400000,
+     "timeline_start": 7056000000
+    }
+   ]
+  },
+  {
+   "durations": [
+    7056000000,
+    7056000000,
+    7056000000
+   ],
+   "start": 3528000000,
+   "end": 17640000000,
+   "expected": [
+    {
+     "part": 0,
+     "start": 3528000000,
+     "end": 7056000000,
+     "timeline_start": 3528000000
+    },
+    {
+     "part": 1,
+     "start": 0,
+     "end": 7056000000,
+     "timeline_start": 7056000000
+    },
+    {
+     "part": 2,
+     "start": 0,
+     "end": 3528000000,
+     "timeline_start": 14112000000
+    }
+   ]
+  },
+  {
+   "durations": [
+    7056000000,
+    0,
+    7056000000
+   ],
+   "start": 6350400000,
+   "end": 7761600000,
+   "expected": [
+    {
+     "part": 0,
+     "start": 6350400000,
+     "end": 7056000000,
+     "timeline_start": 6350400000
+    },
+    {
+     "part": 2,
+     "start": 0,
+     "end": 705600000,
+     "timeline_start": 7056000000
+    }
+   ]
+  },
+  {
+   "durations": [
+    7056000000,
+    7056000000
+   ],
+   "start": 7056000000,
+   "end": 7056000000,
+   "expected": []
+  },
+  {
+   "durations": [
+    7056000000,
+    7056000000
+   ],
+   "start": 7055999990,
+   "end": 7056000010,
+   "expected": [
+    {
+     "part": 0,
+     "start": 7055999990,
+     "end": 7056000010,
+     "timeline_start": 7055999990
+    }
+   ]
+  },
+  {
+   "durations": [
+    7056000000
+   ],
+   "start": 8467200000,
+   "end": 10584000000,
+   "expected": [
+    {
+     "part": 0,
+     "start": 8467200000,
+     "end": 10584000000,
+     "timeline_start": 8467200000
+    }
+   ]
+  },
+  {
+   "durations": [],
+   "start": 0,
+   "end": 705600000,
+   "expected": []
+  }
+ ]
+}
