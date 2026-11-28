@@ -31,11 +31,17 @@ public struct ProjectFile: Sendable, Equatable {
     public enum Failure: Error, Equatable, LocalizedError {
         case malformed
         case newerFormat(Int)
+        /// maxFileSize を超える
+        case tooLarge
+        /// 通常のファイルではない（フォルダ・名前付きパイプ・デバイスなど）
+        case notAFile
 
         public var errorDescription: String? {
             switch self {
-            case .malformed: L10n.tr("プロジェクトの形式が不正です。")
-            case .newerFormat(let version): L10n.tr("このプロジェクトは新しい版の Split で作られています (format %lld)。", version)
+            case .malformed: L10n.tr("プロジェクトファイルを読み取れません。壊れているか、Split のプロジェクトではありません。")
+            case .newerFormat(let version): L10n.tr("このプロジェクトは新しい版の Split で作られています (format %lld)。Split を更新してから開いてください。", version)
+            case .tooLarge: L10n.tr("プロジェクトファイルが大きすぎます（32MB まで）。動画ではなく .splitproj を選んでください。")
+            case .notAFile: L10n.tr("プロジェクトとして開けるのは通常のファイルだけです（フォルダなどは開けません）。")
             }
         }
     }
@@ -105,18 +111,32 @@ public struct ProjectFile: Sendable, Equatable {
     public static let maxFileSize = 32 << 20
     /// 名前テンプレートの最大長（ファイル名は 255 バイトまでなので十分）。
     static let maxTemplateLength = 1024
+    /// 時刻として受け付ける大きさ（±100 年）。これを超える値は壊れているか細工されたものとして読まない
+    /// （巨大な値のまま長さや差を計算させない）。
+    static let maxTimeMagnitude = MediaTime.seconds(100 * 365.25 * 86_400)
+    /// 通し番号の上限（次の番号を振る足し算であふれさせない）。範囲外は 0（振り直し）にする
+    static let maxSequence = 1_000_000_000
+    /// クリップの名前・メモの最大文字数
+    static let maxTextLength = 1000
 
     public static func read(from url: URL) throws -> ProjectFile {
-        let size = (try? url.resourceValues(forKeys: [.fileSizeKey]).fileSize) ?? 0
-        guard size <= maxFileSize else { throw Failure.malformed }
-        return try decode(Data(contentsOf: url), projectURL: url)
+        // 中身を読む前に、通常のファイルかどうかと大きさを確かめる（名前付きパイプは読むと止まり、
+        // 誤って選んだ動画はメモリを使い切る）。シンボリックリンクは指す先で判断する
+        let target = url.resolvingSymlinksInPath()
+        let values = try target.resourceValues(forKeys: [.isRegularFileKey, .fileSizeKey])
+        guard values.isRegularFile == true else { throw Failure.notAFile }
+        guard (values.fileSize ?? 0) <= maxFileSize else { throw Failure.tooLarge }
+        return try decode(Data(contentsOf: target), projectURL: url)
     }
 
     public static func decode(_ data: Data, projectURL: URL?) throws -> ProjectFile {
         guard let payload = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] else {
             throw Failure.malformed
         }
-        if let version = int(payload["format"]), version > formatVersion { throw Failure.newerFormat(version) }
+        if let raw = payload["format"] {
+            guard let version = boundedInt(raw, 0...10_000) else { throw Failure.malformed }
+            if version > formatVersion { throw Failure.newerFormat(version) }
+        }
         let baseDirectory = projectURL?.deletingLastPathComponent()
         var file = ProjectFile()
 
@@ -133,8 +153,8 @@ public struct ProjectFile: Sendable, Equatable {
             // 旧版には enabled が無い。無ければ書き出す側に倒す
             let enabled = (raw["enabled"] as? Bool) ?? true
             state.add(Clip(id: id, range: TimeRange(start: start, end: end),
-                           name: raw["name"] as? String ?? "", note: raw["note"] as? String ?? "",
-                           seq: int(raw["seq"]) ?? 0, enabled: enabled))
+                           name: text(raw["name"]), note: text(raw["note"]),
+                           seq: boundedInt(raw["seq"], 0...maxSequence) ?? 0, enabled: enabled))
         }
         state.inPoint = time(edit, flicks: "in_flicks", seconds: "in_point")
         state.outPoint = time(edit, flicks: "out_flicks", seconds: "out_point")
@@ -239,23 +259,48 @@ public struct ProjectFile: Sendable, Equatable {
         return parts.isEmpty ? nil : parts.joined(separator: "/")
     }
 
+    /// 時刻を読む。flicks（整数）を優先し、無いか範囲外なら秒を使う。真偽値・範囲外（±100 年超）・NaN は時刻として読まない。
     private static func time(_ dict: [String: Any], flicks: String, seconds: String) -> MediaTime? {
-        if let value = dict[flicks] as? NSNumber { return MediaTime(flicks: value.int64Value) }
-        if let value = double(dict[seconds] as Any) { return MediaTime(seconds: value) }
+        if let number = dict[flicks] as? NSNumber, !isBoolean(number) {
+            let approximate = number.doubleValue
+            if approximate.isFinite, abs(approximate) <= Double(maxTimeMagnitude.flicks) {
+                return MediaTime(flicks: number.int64Value)
+            }
+        }
+        if let value = double(dict[seconds] as Any), value.isFinite, abs(value) <= maxTimeMagnitude.seconds {
+            return MediaTime(seconds: value)
+        }
         return nil
+    }
+
+    private static func isBoolean(_ number: NSNumber) -> Bool { CFGetTypeID(number) == CFBooleanGetTypeID() }
+
+    /// 範囲内の整数だけを返す（巨大な数・小数・真偽値は nil。NSNumber の intValue は範囲外で値が定まらないため）。
+    private static func boundedInt(_ value: Any?, _ range: ClosedRange<Int>) -> Int? {
+        guard let value else { return nil }
+        if let number = value as? NSNumber {
+            guard !isBoolean(number) else { return nil }
+            let approximate = number.doubleValue
+            guard approximate.isFinite, approximate == approximate.rounded(),
+                  approximate >= Double(range.lowerBound), approximate <= Double(range.upperBound) else { return nil }
+            return number.intValue
+        }
+        if let text = value as? String, let number = Int(text.trimmingCharacters(in: .whitespaces)), range.contains(number) {
+            return number
+        }
+        return nil
+    }
+
+    /// 名前・メモ。文字列でなければ空、長すぎれば maxTextLength 文字で切る。
+    private static func text(_ value: Any?) -> String {
+        guard let string = value as? String else { return "" }
+        return string.count > maxTextLength ? String(string.prefix(maxTextLength)) : string
     }
 
     private static func double(_ value: Any) -> Double? {
         if value is NSNull { return nil }
         if let number = value as? NSNumber, CFGetTypeID(number) != CFBooleanGetTypeID() { return number.doubleValue }
         if let text = value as? String { return Double(text) }
-        return nil
-    }
-
-    private static func int(_ value: Any?) -> Int? {
-        guard let value else { return nil }
-        if let number = value as? NSNumber { return number.intValue }
-        if let text = value as? String { return Int(text) }
         return nil
     }
 

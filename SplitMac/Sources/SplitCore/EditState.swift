@@ -47,11 +47,11 @@ public struct EditState: Hashable, Sendable, Codable {
 
     // MARK: - 追加・削除・移動
 
-    /// 末尾に追加し、その番号を返す。seq が 0 なら新しい通し番号を振る。
+    /// 末尾に追加し、その番号を返す。seq が 0 以下なら新しい通し番号を振る。
     @discardableResult
     public mutating func add(_ clip: Clip) -> Int {
         var item = clip
-        if item.seq == 0 {
+        if item.seq <= 0 {
             lastSeq += 1
             item.seq = lastSeq
         } else {
@@ -107,6 +107,36 @@ public struct EditState: Hashable, Sendable, Codable {
     public mutating func removeAll() {
         clips.removeAll()
         lastSeq = 0
+    }
+
+    /// クリップと In / Out を動画の長さ [0, duration] に収める（プロジェクトを開いたときに使う）。
+    ///
+    /// 他人から受け取ったプロジェクトや、別の（短い）動画に差し替えたプロジェクトでは、範囲が動画の外を指すことがある。
+    /// はみ出した部分は詰め、詰めると minDuration より短くなるクリップは取り除く。duration が 0 以下（長さが分からない）
+    /// なら何もしない。戻り値は取り除いた件数と、範囲を詰めた件数。
+    @discardableResult
+    public mutating func clamp(to duration: MediaTime,
+                               minDuration: MediaTime = EditConstants.minClipDuration) -> (removed: Int, trimmed: Int) {
+        guard duration > .zero else { return (0, 0) }
+        let bounds = TimeRange(start: .zero, end: duration)
+        var removed = 0, trimmed = 0
+        var kept: [Clip] = []
+        for var clip in clips {
+            let range = clip.range.clamped(to: bounds)
+            if range.duration < minDuration {
+                removed += 1
+                continue
+            }
+            if range != clip.range {
+                clip.range = range
+                trimmed += 1
+            }
+            kept.append(clip)
+        }
+        clips = kept
+        inPoint = inPoint?.clamped(.zero, duration)
+        outPoint = outPoint?.clamped(.zero, duration)
+        return (removed, trimmed)
     }
 
     // MARK: - 属性

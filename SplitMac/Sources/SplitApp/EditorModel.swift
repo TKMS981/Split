@@ -221,8 +221,12 @@ final class EditorModel {
         documentRevision += 1
         title = document.displayName
         viewport.setDuration(document.duration)
+        // プロジェクトのクリップが動画の外を指していたら（別の動画・細工したファイル）、動画の長さに収める
+        var adjusted: (removed: Int, trimmed: Int) = (0, 0)
         if let project {
-            session.reset(to: project.edit)
+            var edit = project.edit
+            adjusted = edit.clamp(to: document.duration)
+            session.reset(to: edit)
             pausedPosition = project.position.clamped(.zero, document.duration)
             mode = project.mode
             exportSettings = project.export
@@ -251,6 +255,12 @@ final class EditorModel {
             if info.isVariableFrameRate { description += " VFR" }
         }
         setStatus(description)
+        if adjusted.removed > 0 || adjusted.trimmed > 0 {
+            // 読み込んだ内容から変わったので、保存し直すまで「編集済み」にする
+            isDirty = true
+            setStatus(L10n.tr("動画の長さに合わないクリップを調整しました（除外 %1$lld 件・短縮 %2$lld 件）。取り消すには保存せずに閉じてください。",
+                              adjusted.removed, adjusted.trimmed), error: true)
+        }
         NSDocumentController.shared.noteNewRecentDocumentURL(project.map { _ in projectURL ?? document.urls[0] } ?? document.urls[0])
     }
 

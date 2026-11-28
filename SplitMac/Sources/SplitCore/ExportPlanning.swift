@@ -86,18 +86,41 @@ public struct ExportSelection: Sendable, Hashable {
 public enum FileNaming {
     /// 既存ファイル（と taken に入っているパス）を上書きしないよう `_1`, `_2`… を付ける。
     /// taken は同じバッチで先に割り当てたパス（まだディスクに無いので存在確認では避けられない）。
+    ///
+    /// taken との比較は `collisionKey` で行う（APFS の既定は大文字・小文字と Unicode の正規化の違いを区別しないので、
+    /// `Opening.mp4` と `opening.mp4` は同じファイルになる）。`_999` まで埋まっていても元の名前へは戻さず
+    /// （上書きになるため）、ランダムな 8 桁を付ける。
     public static func uniqueURL(_ url: URL, taken: Set<String> = [],
                                  exists: (URL) -> Bool = { FileManager.default.fileExists(atPath: $0.path) }) -> URL {
-        if !exists(url) && !taken.contains(url.path) { return url }
-        let ext = url.pathExtension
-        let stem = url.deletingPathExtension().lastPathComponent
-        let directory = url.deletingLastPathComponent()
+        let takenKeys = Set(taken.map { collisionKey($0) })
+        if isFree(url, takenKeys, exists) { return url }
         for counter in 1..<1000 {
-            var candidate = directory.appendingPathComponent("\(stem)_\(counter)")
-            if !ext.isEmpty { candidate.appendPathExtension(ext) }
-            if !exists(candidate) && !taken.contains(candidate.path) { return candidate }
+            let candidate = numbered(url, String(counter))
+            if isFree(candidate, takenKeys, exists) { return candidate }
         }
-        return url
+        var last = numbered(url, String(UUID().uuidString.prefix(8)))
+        for _ in 0..<16 {
+            if isFree(last, takenKeys, exists) { break }
+            last = numbered(url, String(UUID().uuidString.prefix(8)))
+        }
+        return last
+    }
+
+    private static func isFree(_ candidate: URL, _ takenKeys: Set<String>, _ exists: (URL) -> Bool) -> Bool {
+        !exists(candidate) && !takenKeys.contains(collisionKey(candidate.path))
+    }
+
+    /// `stem_suffix.ext`（同じフォルダ）。
+    private static func numbered(_ url: URL, _ suffix: String) -> URL {
+        let ext = url.pathExtension
+        var result = url.deletingLastPathComponent().appendingPathComponent("\(url.deletingPathExtension().lastPathComponent)_\(suffix)")
+        if !ext.isEmpty { result.appendPathExtension(ext) }
+        return result
+    }
+
+    /// 同じファイルを指すかを比べるための鍵（Unicode の正規化を NFC にそろえ、大文字・小文字を区別しない）。
+    public static func collisionKey(_ path: String) -> String {
+        path.precomposedStringWithCanonicalMapping.folding(options: .caseInsensitive, locale: nil).precomposedStringWithCanonicalMapping
     }
 }
 
@@ -128,16 +151,18 @@ public enum ExportPlanner {
                             exists: (URL) -> Bool = { FileManager.default.fileExists(atPath: $0.path) }) -> [PlannedOutput] {
         let ext = settings.outputExtension(sourceExtension: sourceExtension)
         var used = Set<String>()
+        var usedKeys = Set<String>()
         var outputs: [PlannedOutput] = []
         for (number, clip) in selection.targets {
             let name = NameTemplate.outputFilename(for: clip, stem: stem, index: number, ext: ext,
                                                    template: settings.nameTemplate, date: date)
             var destination = outputDirectory.appendingPathComponent(name)
-            // 同じバッチ内での名前衝突も避ける（同じ名前のクリップを分割したときなど）
-            if !settings.overwrite || used.contains(destination.path) {
+            // 同じバッチ内での名前衝突も避ける（同じ名前のクリップを分割したとき、大文字・小文字だけが違うときなど）
+            if !settings.overwrite || usedKeys.contains(FileNaming.collisionKey(destination.path)) {
                 destination = FileNaming.uniqueURL(destination, taken: used, exists: exists)
             }
             used.insert(destination.path)
+            usedKeys.insert(FileNaming.collisionKey(destination.path))
             outputs.append(PlannedOutput(number: number, clip: clip, destination: destination,
                                          segments: timeline.sourceRanges(for: clip.range)))
         }

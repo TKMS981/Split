@@ -367,8 +367,13 @@
 "ファイルが見つかりません: %@" = "File not found: %@";
 "この形式は開けません: %@" = "Can't open this format: %@";
 "映像も音声も含まれていません: %@" = "No video or audio: %@";
-"プロジェクトの形式が不正です。" = "The project file is invalid.";
-"このプロジェクトは新しい版の Split で作られています (format %lld)。" = "This project was created with a newer version of Split (format %lld).";
+"プロジェクトファイルを読み取れません。壊れているか、Split のプロジェクトではありません。" = "Can't read the project file. It may be damaged, or it isn't a Split project.";
+"このプロジェクトは新しい版の Split で作られています (format %lld)。Split を更新してから開いてください。" = "This project was created with a newer version of Split (format %lld). Update Split, then open it again.";
+"プロジェクトファイルが大きすぎます（32MB まで）。動画ではなく .splitproj を選んでください。" = "The project file is too large (32 MB maximum). Choose a .splitproj file, not a video.";
+"プロジェクトとして開けるのは通常のファイルだけです（フォルダなどは開けません）。" = "Only regular files can be opened as projects (not folders or other items).";
+"動画の長さに合わないクリップを調整しました（除外 %1$lld 件・短縮 %2$lld 件）。取り消すには保存せずに閉じてください。" = "Adjusted clips that didn't fit the video (%1$lld removed, %2$lld shortened). To discard this, close without saving.";
+"時間が長すぎます（999999 時間まで）。" = "The time is too long (999999 hours maximum).";
+"時刻として読めません。例: 01:23.500 / 1:02:03 / 75.5" = "Not a valid time. Examples: 01:23.500 / 1:02:03 / 75.5";
 "ffmpeg が見つかりません（この形式の処理には ffmpeg が必要です）" = "ffmpeg not found (this format requires ffmpeg)";
 "ffmpeg が失敗しました (code %@): %@" = "ffmpeg failed (code %@): %@";
 "ffmpeg が応答しなくなったため中止しました" = "Stopped because ffmpeg stopped responding";
