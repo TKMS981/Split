@@ -12,7 +12,8 @@ struct ClipListView: View {
     @ViewState private var editingNote: Clip?
 
     var body: some View {
-        VStack(spacing: 0) {
+        _ = model.documentRevision   // hasMedia（文書）は観測されないので版数で知る
+        return VStack(spacing: 0) {
             // タブの名前（クリップ）が見出しを兼ねるので、ここは件数と操作だけ
             HStack(spacing: Spacing.s) {
                 if !summary.isEmpty {
@@ -69,9 +70,15 @@ struct ClipListView: View {
             }
             .listStyle(.inset)
             .overlay {
+                // 動画が無いのか、動画はあるがクリップが無いのかで、次にすることが違う
                 if model.clips.isEmpty {
-                    EmptyStateView(systemImage: "scissors", title: "クリップはまだありません",
-                                   message: "In/Out を決めて A キー、またはカッター（C）でタイムラインをクリック")
+                    if model.hasMedia {
+                        EmptyStateView(systemImage: "scissors", title: "クリップはまだありません",
+                                       message: "In と Out を決めて A キーで追加するか、カッター（C）でタイムラインをクリックして分割します。")
+                    } else {
+                        EmptyStateView(systemImage: "film", title: "動画が開かれていません",
+                                       message: "動画を開くと、切り出したクリップがここに並びます。")
+                    }
                 }
             }
         }
@@ -158,7 +165,10 @@ struct RenameAllSheet: View {
             }
         } buttons: {
             Button("キャンセル", role: .cancel) { dismiss() }
-            Button("適用") { apply(); dismiss() }.keyboardShortcut(.defaultAction)
+            // 不正なテンプレートでは適用できない（理由は入力欄の下に出ている）
+            Button("名前を付け直す") { apply(); dismiss() }
+                .keyboardShortcut(.defaultAction)
+                .disabled(NameTemplate.validationError(template) != nil)
         }
     }
 }
@@ -189,21 +199,19 @@ struct ExportInspector: View {
     var body: some View {
         // 文書（hasMedia・mediaInfo の元）は観測の対象外なので、読み込み・閉じたことを版数で知る
         _ = model.documentRevision
-        return Form {
-            if !model.hasMedia {
-                Section {
-                    Label {
-                        VStack(alignment: .leading, spacing: Spacing.xxs) {
-                            Text("書き出す動画がありません").font(Typography.emphasized)
-                            Text("動画を開くと、ここで書き出し方法を設定できます。")
-                                .font(Typography.secondary).foregroundStyle(.secondary)
-                                .fixedSize(horizontal: false, vertical: true)
-                        }
-                    } icon: {
-                        Image(systemName: "film").foregroundStyle(.secondary)
-                    }
-                }
+        return Group {
+            if model.hasMedia {
+                form(model.exportPreview())
+            } else {
+                // 動画が無いあいだは、触っても意味の無い設定を並べない（クロップ・プロジェクトのタブと同じ扱い）
+                EmptyStateView(systemImage: "square.and.arrow.down", title: "書き出す動画がありません",
+                               message: "動画を開くと、ここで書き出し方法を設定できます。")
             }
+        }
+    }
+
+    private func form(_ preview: EditorModel.ExportPreview) -> some View {
+        Form {
             Section {
                 if model.mode == .batch {
                     Picker("書き出す範囲", selection: $model.exportScope) {
@@ -211,7 +219,7 @@ struct ExportInspector: View {
                     }
                     Toggle("1 本に結合", isOn: $model.exportSettings.mergeClips)
                 } else {
-                    Text("単一モード: 現在の In〜Out を 1 本書き出します")
+                    Text("In〜Out の範囲を 1 本のファイルに書き出します。")
                         .font(Typography.secondary).foregroundStyle(.secondary)
                         .fixedSize(horizontal: false, vertical: true)
                 }
@@ -292,34 +300,41 @@ struct ExportInspector: View {
                     }
                 }
                 if let error = NameTemplate.validationError(model.exportSettings.nameTemplate) {
-                    Label(error, systemImage: "exclamationmark.triangle.fill").font(Typography.secondary).foregroundStyle(Color.failure)
+                    // 何が悪いかに加えて、このまま書き出すとどうなるか（既定の名前になる）を言う
+                    Label(L10n.tr("%@ 直すまでは既定の名前（{stem}_{index:02d}）で書き出します。", error),
+                          systemImage: "exclamationmark.triangle.fill")
+                        .font(Typography.secondary).foregroundStyle(Color.failure)
+                        .fixedSize(horizontal: false, vertical: true)
                 }
                 Toggle("同名のファイルを上書きする", isOn: $model.exportSettings.overwrite)
             } header: {
                 SectionHeader("保存先")
             }
 
-            Section {
-                switch model.exportPreview() {
-                case .unavailable(let reason):
-                    Text(reason)
-                        .font(Typography.secondary).foregroundStyle(.secondary)
-                        .fixedSize(horizontal: false, vertical: true)
-                case .analyzing:
+            // 書き出せない理由は下端の書き出しボタンの上に出すので、ここでは見通しだけを出す
+            switch preview {
+            case .unavailable:
+                EmptyView()
+            case .analyzing:
+                Section {
                     HStack(spacing: Spacing.s) {
                         ProgressView().controlSize(.small)
                         Text("キーフレームを解析中…").font(Typography.secondary).foregroundStyle(.secondary)
                     }
-                case .planned(let decisions):
+                } header: {
+                    SectionHeader("書き出し方式の見通し")
+                }
+            case .planned(let decisions):
+                Section {
                     ForEach(Array(decisions.prefix(6).enumerated()), id: \.offset) { _, decision in
                         MethodRow(filename: decision.filename, method: decision.method)
                     }
                     if decisions.count > 6 {
                         Text(L10n.tr("ほか %lld 件", decisions.count - 6)).font(Typography.secondary).foregroundStyle(.secondary)
                     }
+                } header: {
+                    SectionHeader("書き出し方式の見通し")
                 }
-            } header: {
-                SectionHeader("書き出し方式の見通し")
             }
         }
         .formStyle(.grouped)
@@ -335,6 +350,11 @@ struct ExportInspector: View {
                             Label($0, systemImage: "exclamationmark.triangle").font(Typography.caption).foregroundStyle(Color.warning)
                         }
                     }
+                } else if let reason = Self.unavailableReason(preview) {
+                    // 押しても書き出せない理由を、押す前にボタンのすぐ上で示す
+                    Label(reason, systemImage: "info.circle")
+                        .font(Typography.secondary).foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
                 }
                 Button {
                     model.startExport()
@@ -345,12 +365,18 @@ struct ExportInspector: View {
                 }
                 .controlSize(.large)
                 .prominentButton()
-                .disabled(!model.canStartExport)
+                .disabled(!model.canStartExport || Self.unavailableReason(preview) != nil)
             }
             .padding(Spacing.l)
             .background(.bar)
             .overlay(alignment: .top) { Divider() }
         }
+    }
+
+    /// 書き出せない理由（書き出せる・解析中なら nil）。
+    static func unavailableReason(_ preview: EditorModel.ExportPreview) -> String? {
+        if case .unavailable(let reason) = preview { return reason }
+        return nil
     }
 }
 

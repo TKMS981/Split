@@ -101,7 +101,7 @@ struct ContentView: View {
                 Label("カッター", systemImage: "scissors")
             }
             .help("カッターモード (C)。タイムラインをクリックした位置で分割します")
-            Toggle(isOn: $model.snapToKeyframes) { Label("KF 吸着", systemImage: "diamond") }
+            Toggle(isOn: $model.snapToKeyframes) { Label("キーフレームに吸着", systemImage: "diamond") }
                 .help("In/Out とカット位置をキーフレームへ吸着（無劣化カットのズレを防ぐ）")
         }
         ToolbarItem(placement: .primaryAction) {
@@ -139,17 +139,18 @@ struct PreviewArea: View {
                             ProgressView().controlSize(.regular)
                             Text("読み込み中…").font(Typography.body).foregroundStyle(.secondary)
                         }
+                    } else if let error = model.openError {
+                        // 開けなかったとき: 何が起きたかをここで示し、同じ場所からやり直せるようにする
+                        // （ステータスバーには繰り返さない）
+                        EmptyStateView(systemImage: "exclamationmark.triangle", title: "開けませんでした",
+                                       verbatimMessage: error) {
+                            openButtons
+                        }
                     } else {
-                        EmptyStateView(systemImage: "film", title: "動画を開く",
-                                       message: "ここへ動画またはフォルダをドロップするか、⌘O で開きます。") {
-                            HStack(spacing: Spacing.s) {
-                                Button("動画を開く…") { model.presentOpenPanel() }
-                                    .prominentButton()
-                                Button("フォルダを開く…") { model.presentOpenFolderPanel() }
-                                    .glassButton()
-                            }
-                            .controlSize(.large)
-                            .padding(.top, Spacing.xs)
+                        // ボタンが「開く」を言うので、見出しは状態（何をすればよいか）を言う
+                        EmptyStateView(systemImage: "film", title: "動画をここへドロップ",
+                                       message: "フォルダをドロップすると、中の動画を 1 本のタイムラインにつなげます。") {
+                            openButtons
                         }
                     }
                 }
@@ -158,6 +159,19 @@ struct PreviewArea: View {
             }
         }
         .background(Color.previewBackground)
+    }
+
+    private var openButtons: some View {
+        HStack(spacing: Spacing.s) {
+            Button("動画を開く…") { model.presentOpenPanel() }
+                .prominentButton()
+                .help("動画を開く (⌘O)")
+            Button("フォルダを開く…") { model.presentOpenFolderPanel() }
+                .glassButton()
+                .help("フォルダを連続タイムラインとして開く (⇧⌘O)")
+        }
+        .controlSize(.large)
+        .padding(.top, Spacing.xs)
     }
 }
 
@@ -339,11 +353,16 @@ struct TransportBar: View {
 }
 
 /// タイムコードの直接入力欄。
+///
+/// 読めない値で確定したときは、打った文字を残したまま枠を赤くし、理由をツールチップと VoiceOver で伝える
+/// （黙って元に戻すと、何が悪かったのか分からない）。打ち直し始めると表示を消し、確定せずに離れたら元の値に戻す。
+/// 空にして確定したときは何も変えない。
 struct TimecodeField: View {
     let value: MediaTime?
     let placeholder: String
     let commit: (MediaTime) -> Void
     @ViewState private var text = ""
+    @ViewState private var error: String?
     @FocusState private var focused: Bool
 
     var body: some View {
@@ -352,12 +371,40 @@ struct TimecodeField: View {
             .frame(width: 100)
             .textFieldStyle(.roundedBorder)
             .focused($focused)
-            .onSubmit {
-                if let parsed = Timecode.parse(text) { commit(parsed) } else { text = value.map { Timecode.format($0) } ?? "" }
+            .overlay {
+                if error != nil {
+                    RoundedRectangle(cornerRadius: Radius.small).strokeBorder(Color.failure, lineWidth: 1.5)
+                        .allowsHitTesting(false)
+                }
             }
-            .onAppear { text = value.map { Timecode.format($0) } ?? "" }
-            .onChange(of: value) { _, newValue in if !focused { text = newValue.map { Timecode.format($0) } ?? "" } }
+            .help(error ?? L10n.tr("時刻を入力して Return で確定（例: 01:23.500）"))
+            .accessibilityHint(error ?? "")
+            .onSubmit(submit)
+            .onAppear { text = formatted(value) }
+            .onChange(of: value) { _, newValue in if !focused { text = formatted(newValue) } }
+            .onChange(of: text) { _, _ in error = nil }
+            .onChange(of: focused) { _, isFocused in
+                guard !isFocused else { return }
+                error = nil
+                text = formatted(value)
+            }
     }
+
+    private func submit() {
+        if let parsed = Timecode.parse(text) {
+            error = nil
+            commit(parsed)
+            text = formatted(parsed)
+        } else if let message = Timecode.parseError(text) {
+            error = message
+            NSSound.beep()
+            AccessibilityNotification.Announcement(message).post()
+        } else {
+            text = formatted(value)
+        }
+    }
+
+    private func formatted(_ time: MediaTime?) -> String { time.map { Timecode.format($0) } ?? "" }
 }
 
 struct StatusBar: View {
@@ -366,12 +413,14 @@ struct StatusBar: View {
     var body: some View {
         _ = model.documentRevision   // hasMedia（文書）は観測されないので版数で知る
         return HStack(spacing: Spacing.s) {
-            if model.status.isError {
+            // 動画を開く前の案内と、開けなかったときのエラーはプレビューに出しているので、ここでは繰り返さない
+            // （それ以外のエラーと読み込み中は出す）
+            let visible = (model.hasMedia || model.isLoading || model.status.isError) && !(model.openError != nil && !model.hasMedia)
+            if visible && model.status.isError {
                 Image(systemName: "exclamationmark.triangle.fill").foregroundStyle(Color.failure)
                     .accessibilityHidden(true)
             }
-            // 動画を開く前の案内はプレビューに出しているので、ここでは繰り返さない（エラーと読み込み中は出す）
-            if model.hasMedia || model.isLoading || model.status.isError {
+            if visible {
                 Text(model.status.text)
                     .foregroundStyle(model.status.isError ? Color.failure : Color.secondary)
                     .lineLimit(1)

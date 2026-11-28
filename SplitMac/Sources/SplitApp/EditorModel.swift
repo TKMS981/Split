@@ -99,6 +99,9 @@ final class EditorModel {
 
     // MARK: その他
     private(set) var status = StatusMessage(text: L10n.tr("動画をドロップするか、⌘O で開いてください。"))
+    /// 動画・フォルダ・プロジェクトを開けなかった理由。動画が無いあいだプレビューの空の表示に出す
+    /// （次に開き始めるか、閉じると消える）
+    private(set) var openError: String?
     var folderRequest: FolderRequest?
 
     struct FolderRequest: Identifiable {
@@ -142,6 +145,12 @@ final class EditorModel {
     var redoLabel: String? { session.history.redoLabel }
     var selectedIndex: Int? { selectedClipID.flatMap { state.index(of: $0) } }
 
+    /// 開けなかったことを知らせる。動画を開いていなければプレビューにも出す。
+    func reportOpenError(_ text: String) {
+        setStatus(text, error: true)
+        if !hasMedia { openError = text }
+    }
+
     func setStatus(_ text: String, error: Bool = false) {
         status = StatusMessage(text: text, isError: error)
         if error { logger.notice("\(text, privacy: .public)") }
@@ -170,7 +179,7 @@ final class EditorModel {
     func openFolder(_ folder: URL) {
         let files = FolderScanner.sorted(FolderScanner.videos(in: folder), by: .name)
         guard !files.isEmpty else {
-            setStatus(L10n.tr("フォルダに動画がありません: %@", folder.lastPathComponent), error: true)
+            reportOpenError(L10n.tr("フォルダに動画がありません: %@", folder.lastPathComponent))
             return
         }
         folderRequest = FolderRequest(folder: folder, files: files)
@@ -199,6 +208,7 @@ final class EditorModel {
         // プロジェクト以外（動画・フォルダ）を開いたら、前に開いていたプロジェクトとの結び付きを外す
         // （残っていると ⌘S が別の動画の内容で前のプロジェクトを上書きしてしまう）
         if project == nil { projectURL = nil }
+        openError = nil
         isLoading = true
         setStatus(L10n.tr("読み込み中: %@", urls.first?.lastPathComponent ?? ""))
         analysisTask = Task { [weak self] in
@@ -211,7 +221,7 @@ final class EditorModel {
             } catch {
                 guard let self, !Task.isCancelled else { return }
                 self.isLoading = false
-                self.setStatus(error.localizedDescription, error: true)
+                self.reportOpenError(error.localizedDescription)
             }
         }
     }
@@ -415,6 +425,7 @@ final class EditorModel {
         preview.view.display(nil)
         preview.showPosition(.zero, duration: .zero)
         title = "Split"
+        openError = nil
     }
 
     // MARK: - プロジェクト
@@ -436,7 +447,7 @@ final class EditorModel {
             projectURL = url
             load(sources, restoring: project)
         } catch {
-            setStatus(L10n.tr("プロジェクトを開けません: %@", error.localizedDescription), error: true)
+            reportOpenError(L10n.tr("プロジェクトを開けません: %@", error.localizedDescription))
         }
     }
 
@@ -516,7 +527,8 @@ final class EditorModel {
 
     func setInPoint(_ time: MediaTime? = nil) {
         guard hasMedia else { return }
-        let raw = time ?? position
+        // 入力欄に打った値が動画の外でも、動画の範囲に収める
+        let raw = (time ?? position).clamped(.zero, duration)
         let value = snapped(raw)
         edit("In 点の設定") { $0.inPoint = value }
         setStatus(L10n.tr("In 点: %@", Timecode.format(value)) + snapNote(raw, value))
@@ -524,7 +536,8 @@ final class EditorModel {
 
     func setOutPoint(_ time: MediaTime? = nil) {
         guard hasMedia else { return }
-        let raw = time ?? position
+        // 入力欄に打った値が動画の外でも、動画の範囲に収める
+        let raw = (time ?? position).clamped(.zero, duration)
         let value = snapped(raw)
         edit("Out 点の設定") { $0.outPoint = value }
         setStatus(L10n.tr("Out 点: %@", Timecode.format(value)) + snapNote(raw, value))

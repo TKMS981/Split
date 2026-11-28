@@ -152,6 +152,8 @@ struct EmptyStateView<Actions: View>: View {
     let systemImage: String
     let title: LocalizedStringKey
     var message: LocalizedStringKey?
+    /// 訳し済み・実行時に決まる説明（エラーの内容など）。選択してコピーできる
+    var verbatimMessage: String?
     @ViewBuilder var actions: () -> Actions
 
     var body: some View {
@@ -169,6 +171,16 @@ struct EmptyStateView<Actions: View>: View {
                     .foregroundStyle(.tertiary)
                     .multilineTextAlignment(.center)
                     .lineSpacing(Typography.lineSpacing)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+            if let verbatimMessage {
+                Text(verbatim: verbatimMessage)
+                    .font(Typography.secondary)
+                    .foregroundStyle(.secondary)
+                    .multilineTextAlignment(.center)
+                    .lineSpacing(Typography.lineSpacing)
+                    .lineLimit(6)
+                    .textSelection(.enabled)
                     .fixedSize(horizontal: false, vertical: true)
             }
             actions()

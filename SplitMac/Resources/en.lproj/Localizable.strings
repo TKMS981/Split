@@ -56,7 +56,6 @@
 "単一: In〜Out の 1 箇所 / 複数一括: クリップ一覧をまとめて書き出す" = "Single: export one In–Out range. Batch: export all clips in the list.";
 "カッター" = "Cutter";
 "カッターモード (C)。タイムラインをクリックした位置で分割します" = "Cutter mode (C). Click the timeline to split at that point.";
-"KF 吸着" = "Snap to Keyframes";
 "In/Out とカット位置をキーフレームへ吸着（無劣化カットのズレを防ぐ）" = "Snap In/Out points and cuts to keyframes (keeps lossless cuts exact)";
 "インスペクタ" = "Inspector";
 "書き出し (⌘E)" = "Export (⌘E)";
@@ -69,8 +68,6 @@
 /* MARK: - プレビュー */
 "プレビュー" = "Preview";
 "読み込み中…" = "Loading…";
-"動画を開く" = "Open a Video";
-"ここへ動画またはフォルダをドロップするか、⌘O で開きます。" = "Drop a video or folder here, or press ⌘O.";
 "フォルダを開く…" = "Open Folder…";
 "ドラッグして切り抜く範囲を指定します（Esc で終了）" = "Drag to set the crop area (press Esc when done)";
 
@@ -142,14 +139,12 @@
 "この範囲を In/Out に" = "Set In/Out to This Range";
 "削除" = "Delete";
 "クリップはまだありません" = "No Clips Yet";
-"In/Out を決めて A キー、またはカッター（C）でタイムラインをクリック" = "Set In/Out and press A, or turn on the cutter (C) and click the timeline.";
 "書き出しの対象に含める" = "Include in export";
 "%lld 番を書き出す" = "Export clip %lld";
 "自動命名" = "Automatic name";
 "一括リネーム" = "Rename All";
 "ファイル名" = "File Name";
 "空欄にすると自動命名に戻ります。使える変数: %@" = "Leave empty to use automatic names. Variables: %@";
-"適用" = "Apply";
 "メモ / ラベル" = "Note / Label";
 "例: ここ危ない / 景色良い" = "e.g. Shaky part / Nice view";
 "保存" = "Save";
@@ -161,7 +156,6 @@
 "選択中のクリップのみ" = "Selected clip only";
 "現在の In/Out 範囲" = "Current In/Out range";
 "1 本に結合" = "Merge into One File";
-"単一モード: 現在の In〜Out を 1 本書き出します" = "Single mode exports the current In–Out range as one file.";
 "形式" = "Format";
 "音声" = "Audio";
 "映像＋音声（標準）" = "Video + Audio (Standard)";
@@ -484,3 +478,16 @@
 "書き出しの対象" = "Included";
 "プロジェクトを保存 (⌘S)" = "Save Project (⌘S)";
 "プレビュー上をドラッグして範囲を指定します（Esc で終了）" = "Drag on the preview to set the area (Esc to finish)";
+
+/* MARK: - 入力の誤り・空の状態 */
+"開けませんでした" = "Couldn't Open";
+"動画をここへドロップ" = "Drop a Video Here";
+"フォルダをドロップすると、中の動画を 1 本のタイムラインにつなげます。" = "Drop a folder to join its videos into one timeline.";
+"フォルダを連続タイムラインとして開く (⇧⌘O)" = "Open a folder as one continuous timeline (⇧⌘O)";
+"時刻を入力して Return で確定（例: 01:23.500）" = "Type a time and press Return (for example, 01:23.500)";
+"In〜Out の範囲を 1 本のファイルに書き出します。" = "Exports the In–Out range as one file.";
+"%@ 直すまでは既定の名前（{stem}_{index:02d}）で書き出します。" = "%@ Until it's fixed, files get the default name ({stem}_{index:02d}).";
+"In と Out を決めて A キーで追加するか、カッター（C）でタイムラインをクリックして分割します。" = "Set In and Out, then press A to add a clip, or turn on the cutter (C) and click the timeline to split.";
+"動画が開かれていません" = "No Video Open";
+"動画を開くと、切り出したクリップがここに並びます。" = "Open a video, and the clips you cut appear here.";
+"名前を付け直す" = "Rename All";
