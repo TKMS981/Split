@@ -166,8 +166,9 @@ public enum FFmpegTool {
         var info = MediaInfo(duration: .seconds(Double(format["duration"] as? String ?? "") ?? 0),
                              containerExtension: "." + url.pathExtension.lowercased(), requiresTranscodeForPreview: true)
         if let video = streams.first(where: { $0["codec_type"] as? String == "video" }) {
-            info.width = video["width"] as? Int ?? 0
-            info.height = video["height"] as? Int ?? 0
+            // ffprobe の出力は素材の中身をそのまま映すので、負の値や巨大な値も来うる
+            info.width = MediaProbe.pixelDimension(Double(video["width"] as? Int ?? 0))
+            info.height = MediaProbe.pixelDimension(Double(video["height"] as? Int ?? 0))
             info.videoCodec = video["codec_name"] as? String ?? "video"
             if let rate = video["avg_frame_rate"] as? String {
                 let parts = rate.split(separator: "/").compactMap { Double($0) }

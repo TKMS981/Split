@@ -93,6 +93,11 @@ final class EditorModel {
     var exportSettings = ExportSettings()
     var exportScope = ExportScope.enabled
     var outputDirectory: URL?
+    /// 保存先がプロジェクトファイルに書かれていた場所で、まだ利用者が確かめていない。
+    /// 他人から受け取ったプロジェクトが勝手な場所（起動項目のフォルダなど）へ書かせないよう、最初の書き出しの前に確かめる
+    private(set) var outputDirectoryNeedsConfirmation = false
+    /// 保存先の確認を出している
+    var confirmOutputDirectory = false
     private(set) var exportProgress: ExportProgress?
     var exportResult: ExportSummary?
     var confirmLongGIF = false
@@ -244,11 +249,13 @@ final class EditorModel {
             showWaveform = project.showWaveform
             loop = project.loop
             outputDirectory = project.outputDirectory
+            outputDirectoryNeedsConfirmation = Self.requiresOutputDirectoryConfirmation(project.outputDirectory, sources: document.urls)
         } else {
             session.reset(to: EditState())
             pausedPosition = .zero
             mode = .single
             outputDirectory = nil
+            outputDirectoryNeedsConfirmation = false
         }
         isDirty = false
         selectedClipID = nil
@@ -960,6 +967,11 @@ final class EditorModel {
             setStatus(error, error: true)
             return
         }
+        // プロジェクトに書かれていた保存先は、最初の書き出しの前に場所を見せて確かめる（C6）
+        if outputDirectoryNeedsConfirmation {
+            confirmOutputDirectory = true
+            return
+        }
         if exportSettings.isGIF && !confirmed,
            selection.targets.contains(where: { $0.clip.duration.seconds > ExportEngine.gifMaxSeconds }) {
             confirmLongGIF = true
@@ -1028,13 +1040,39 @@ final class EditorModel {
         }
     }
 
-    func chooseOutputDirectory() {
+    /// 保存先を選ぶ。thenExport なら、選んだあと続けて書き出す（保存先の確認から来たとき）。
+    func chooseOutputDirectory(thenExport: Bool = false) {
         let panel = NSOpenPanel()
         panel.canChooseFiles = false
         panel.canChooseDirectories = true
         panel.canCreateDirectories = true
-        panel.directoryURL = outputDirectory ?? document?.urls.first?.deletingLastPathComponent()
-        if panel.runModal() == .OK { outputDirectory = panel.url }
+        panel.prompt = L10n.tr("このフォルダに保存")
+        // 確かめていない保存先からは始めない（元の動画のフォルダから選ぶ）
+        let sourceFolder = document?.urls.first?.deletingLastPathComponent()
+        panel.directoryURL = outputDirectoryNeedsConfirmation ? sourceFolder : (outputDirectory ?? sourceFolder)
+        guard panel.runModal() == .OK, let url = panel.url else { return }
+        outputDirectory = url
+        outputDirectoryNeedsConfirmation = false
+        if thenExport { startExport() }
+    }
+
+    /// 確認で「この場所に書き出す」を選んだ。
+    func confirmOutputDirectoryAndExport() {
+        outputDirectoryNeedsConfirmation = false
+        startExport()
+    }
+
+    /// 確認で見せる保存先（シンボリックリンクは指す先で見せる）。
+    var outputDirectoryForConfirmation: String {
+        outputDirectory?.resolvingSymlinksInPath().path ?? ""
+    }
+
+    /// プロジェクトから読んだ保存先を、書き出す前に確かめる必要があるか。
+    /// 保存先が無い（元の動画と同じフォルダ）か、元の動画のフォルダと同じなら確かめない。
+    static func requiresOutputDirectoryConfirmation(_ directory: URL?, sources: [URL]) -> Bool {
+        guard let directory else { return false }
+        let target = directory.resolvingSymlinksInPath().standardizedFileURL.path
+        return !sources.contains { $0.deletingLastPathComponent().resolvingSymlinksInPath().standardizedFileURL.path == target }
     }
 
     // MARK: - クロップ

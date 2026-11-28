@@ -288,6 +288,11 @@ struct ExportInspector: View {
                         Button("変更…") { model.chooseOutputDirectory() }
                     }
                 }
+                if model.outputDirectoryNeedsConfirmation {
+                    Label("プロジェクトに保存されていた場所です。最初の書き出しの前に確認します。", systemImage: "exclamationmark.shield")
+                        .font(Typography.secondary).foregroundStyle(.secondary)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
                 LabeledContent("ファイル名") {
                     HStack(spacing: Spacing.s) {
                         TextField(text: $model.exportSettings.nameTemplate, prompt: Text(verbatim: NameTemplate.defaultTemplate)) {

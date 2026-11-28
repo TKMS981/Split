@@ -88,8 +88,8 @@ public enum MediaProbe {
             let (size, transform, fps, minFrame, formats, segments, cursors, timeScale) = try await track.load(
                 .naturalSize, .preferredTransform, .nominalFrameRate, .minFrameDuration, .formatDescriptions,
                 .segments, .canProvideSampleCursors, .naturalTimeScale)
-            info.width = Int(abs(size.width).rounded())
-            info.height = Int(abs(size.height).rounded())
+            info.width = Self.pixelDimension(Double(size.width))
+            info.height = Self.pixelDimension(Double(size.height))
             info.rotation = rotationDegrees(transform)
             if fps > 0 { info.frameRate = FrameRate(approximately: Double(fps)) }
             if minFrame.isValid && minFrame.seconds > 0 && fps > 0 {
@@ -131,8 +131,19 @@ public enum MediaProbe {
                            duration: MediaTime(target.duration), isSimple: filled.count == 1 && sameSpeed)
     }
 
+    /// 素材に書かれた寸法をピクセル数にする。NaN・無限大は 0、巨大な値は maxPixelDimension に止める
+    /// （Int への変換で落ちず、後の縮小・切り抜きの計算も現実的な範囲に収める）。
+    static func pixelDimension(_ value: Double) -> Int {
+        guard value.isFinite else { return 0 }
+        return Int(min(abs(value), Double(maxPixelDimension)).rounded())
+    }
+
+    /// 寸法の上限（16K の 4 倍。これを超える映像は実在しない）
+    static let maxPixelDimension = 65_536
+
     static func rotationDegrees(_ transform: CGAffineTransform) -> Int {
         let angle = atan2(transform.b, transform.a) * 180 / .pi
+        guard angle.isFinite else { return 0 }
         let degrees = Int(angle.rounded())
         return ((degrees % 360) + 360) % 360
     }

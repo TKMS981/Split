@@ -491,3 +491,11 @@
 "動画が開かれていません" = "No Video Open";
 "動画を開くと、切り出したクリップがここに並びます。" = "Open a video, and the clips you cut appear here.";
 "名前を付け直す" = "Rename All";
+
+/* MARK: - 保存先の確認（他人から受け取ったプロジェクト） */
+"プロジェクトに保存されていた場所に書き出しますか？" = "Export to the Folder Saved in the Project?";
+"この場所に書き出す" = "Export Here";
+"別の場所を選ぶ…" = "Choose Another Folder…";
+"書き出し先: %@" = "Export folder: %@";
+"このフォルダに保存" = "Save to This Folder";
+"プロジェクトに保存されていた場所です。最初の書き出しの前に確認します。" = "This folder comes from the project file. You'll be asked to confirm it before the first export.";

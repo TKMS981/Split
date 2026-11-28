@@ -68,6 +68,14 @@ struct ContentView: View {
         .sheet(isPresented: Binding(get: { model.exportResult != nil }, set: { if !$0 { model.exportResult = nil; DockProgress.shared.reset() } })) {
             if let summary = model.exportResult { ExportResultSheet(model: model, summary: summary) }
         }
+        // 他人から受け取ったプロジェクトの保存先へ、確かめずに書き出さない
+        .alert("プロジェクトに保存されていた場所に書き出しますか？", isPresented: $model.confirmOutputDirectory) {
+            Button("この場所に書き出す") { model.confirmOutputDirectoryAndExport() }
+            Button("別の場所を選ぶ…") { model.chooseOutputDirectory(thenExport: true) }
+            Button("キャンセル", role: .cancel) {}
+        } message: {
+            Text(L10n.tr("書き出し先: %@", model.outputDirectoryForConfirmation))
+        }
         .alert("GIF が長くなります", isPresented: $model.confirmLongGIF) {
             Button("書き出す") { model.startExport(confirmed: true) }
             Button("キャンセル", role: .cancel) {}
