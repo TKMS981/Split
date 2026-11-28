@@ -1,0 +1,369 @@
+{
+ "schema": 1,
+ "title": "Timecode の整形と解析",
+ "spec": "spec/SPEC-CORE.md §2",
+ "generated_by": "spec/tools/gen_vectors.py",
+ "units": "時刻はすべて flicks（1 秒 = 705600000）の整数",
+ "cases": [
+  {
+   "op": "format",
+   "flicks": 0,
+   "with_ms": true,
+   "expected": "00:00:00.000"
+  },
+  {
+   "op": "format",
+   "flicks": 2627270553600,
+   "with_ms": true,
+   "expected": "01:02:03.456"
+  },
+  {
+   "op": "format",
+   "flicks": 42335717760,
+   "with_ms": true,
+   "expected": "00:01:00.000"
+  },
+  {
+   "op": "format",
+   "flicks": -705600000,
+   "with_ms": true,
+   "expected": "00:00:00.000"
+  },
+  {
+   "op": "format",
+   "flicks": 43041600000,
+   "with_ms": true,
+   "expected": "00:01:01.000"
+  },
+  {
+   "op": "format",
+   "flicks": 282240,
+   "with_ms": true,
+   "expected": "00:00:00.000"
+  },
+  {
+   "op": "format",
+   "flicks": 352800,
+   "with_ms": true,
+   "expected": "00:00:00.001"
+  },
+  {
+   "op": "format",
+   "flicks": 25401600000000,
+   "with_ms": true,
+   "expected": "10:00:00.000"
+  },
+  {
+   "op": "format",
+   "flicks": 9223372036854775807,
+   "with_ms": true,
+   "expected": "3631020:06:27.833"
+  },
+  {
+   "op": "format",
+   "flicks": 43041600000,
+   "with_ms": false,
+   "expected": "00:01:01"
+  },
+  {
+   "op": "format_seconds",
+   "seconds": 1e+300,
+   "expected": "2500000000000:00:00.000"
+  },
+  {
+   "op": "format_seconds",
+   "seconds": -1e+300,
+   "expected": "00:00:00.000"
+  },
+  {
+   "op": "format_seconds",
+   "note": "null は NaN",
+   "expected": "00:00:00.000"
+  },
+  {
+   "op": "format_duration",
+   "flicks": 46216800000,
+   "expected": "01:05.500"
+  },
+  {
+   "op": "format_duration",
+   "flicks": 2540159576640,
+   "expected": "59:59.999"
+  },
+  {
+   "op": "format_duration",
+   "flicks": 2540160000000,
+   "expected": "01:00:00.000"
+  },
+  {
+   "op": "format_duration",
+   "flicks": 0,
+   "expected": "00:00.000"
+  },
+  {
+   "op": "format_duration",
+   "flicks": -2116800000,
+   "expected": "00:00.000"
+  },
+  {
+   "op": "for_filename",
+   "flicks": 8820000000,
+   "expected": "000012_500"
+  },
+  {
+   "op": "for_filename",
+   "flicks": 0,
+   "expected": "000000_000"
+  },
+  {
+   "op": "for_filename",
+   "flicks": 2627270553600,
+   "expected": "010203_456"
+  },
+  {
+   "op": "parse",
+   "text": "01:02:03.456",
+   "expected": 2627270553600
+  },
+  {
+   "op": "parse",
+   "text": "2:03,5",
+   "expected": 87141600000
+  },
+  {
+   "op": "parse",
+   "text": "7",
+   "expected": 4939200000
+  },
+  {
+   "op": "parse",
+   "text": " 00:90:00 ",
+   "expected": 3810240000000
+  },
+  {
+   "op": "parse",
+   "text": "123:00:00",
+   "expected": 312439680000000
+  },
+  {
+   "op": "parse",
+   "text": "999999:00:00",
+   "expected": 2540157459840000000
+  },
+  {
+   "op": "parse",
+   "text": "9999999:00:00",
+   "expected": null
+  },
+  {
+   "op": "parse",
+   "text": "99999999999999999999:00:00",
+   "expected": null
+  },
+  {
+   "op": "parse",
+   "text": "０１：０２：０３．４５６",
+   "expected": 2627270553600
+  },
+  {
+   "op": "parse",
+   "text": "１：３０",
+   "expected": 63504000000
+  },
+  {
+   "op": "parse",
+   "text": "　12.5　",
+   "expected": 8820000000
+  },
+  {
+   "op": "parse",
+   "text": "2:03，5",
+   "expected": 87141600000
+  },
+  {
+   "op": "parse",
+   "text": " 7\n",
+   "expected": 4939200000
+  },
+  {
+   "op": "parse",
+   "text": "59.9999",
+   "expected": 42335929440
+  },
+  {
+   "op": "parse",
+   "text": "1:59:59.999",
+   "expected": 5080319294400
+  },
+  {
+   "op": "parse",
+   "text": "00:00:00.0005",
+   "expected": 352800
+  },
+  {
+   "op": "parse",
+   "text": "abc",
+   "expected": null
+  },
+  {
+   "op": "parse",
+   "text": "1:2:3:4",
+   "expected": null
+  },
+  {
+   "op": "parse",
+   "text": "",
+   "expected": null
+  },
+  {
+   "op": "parse",
+   "text": "   ",
+   "expected": null
+  },
+  {
+   "op": "parse",
+   "text": "1.",
+   "expected": null
+  },
+  {
+   "op": "parse",
+   "text": "-1",
+   "expected": null
+  },
+  {
+   "op": "parse",
+   "text": "+1",
+   "expected": null
+  },
+  {
+   "op": "parse",
+   "text": "1e3",
+   "expected": null
+  },
+  {
+   "op": "parse",
+   "text": "inf",
+   "expected": null
+  },
+  {
+   "op": "parse",
+   "text": "nan",
+   "expected": null
+  },
+  {
+   "op": "parse",
+   "text": "::",
+   "expected": null
+  },
+  {
+   "op": "parse",
+   "text": ":",
+   "expected": null
+  },
+  {
+   "op": "parse",
+   "text": "1:",
+   "expected": null
+  },
+  {
+   "op": "parse",
+   "text": ":1",
+   "expected": null
+  },
+  {
+   "op": "parse",
+   "text": ".5",
+   "expected": null
+  },
+  {
+   "op": "parse",
+   "text": "1.2.3",
+   "expected": null
+  },
+  {
+   "op": "parse",
+   "text": "0x10",
+   "expected": null
+  },
+  {
+   "op": "parse",
+   "text": "１２３",
+   "expected": null
+  },
+  {
+   "op": "parse",
+   "text": "١",
+   "expected": null
+  },
+  {
+   "op": "parse",
+   "text": "1:60:00:00",
+   "expected": null
+  },
+  {
+   "op": "parse",
+   "text": "12:345",
+   "expected": null
+  },
+  {
+   "op": "parse",
+   "text": "1 2",
+   "expected": null
+  },
+  {
+   "op": "parse",
+   "text": "\u0000",
+   "expected": null
+  },
+  {
+   "op": "parse",
+   "text": "100:00",
+   "expected": null
+  },
+  {
+   "op": "parse",
+   "text": "1:5",
+   "expected": 45864000000
+  },
+  {
+   "op": "parse",
+   "text": "01:02:3",
+   "expected": 2626948800000
+  },
+  {
+   "op": "parse_error",
+   "text": "abc",
+   "expected": "invalid"
+  },
+  {
+   "op": "parse_error",
+   "text": "9999999:00:00",
+   "expected": "too_long"
+  },
+  {
+   "op": "parse_error",
+   "text": "01:02",
+   "expected": "none"
+  },
+  {
+   "op": "parse_error",
+   "text": "",
+   "expected": "none"
+  },
+  {
+   "op": "parse_error",
+   "text": "１：３０",
+   "expected": "none"
+  },
+  {
+   "op": "parse_error",
+   "text": "1:2:3:4",
+   "expected": "invalid"
+  },
+  {
+   "op": "parse_error",
+   "text": "99999999999999999999:00:00",
+   "expected": "too_long"
+  }
+ ]
+}

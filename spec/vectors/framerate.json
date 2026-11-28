@@ -1,0 +1,300 @@
+{
+ "schema": 1,
+ "title": "FrameRate（fps の復元・フレーム番号）",
+ "spec": "spec/SPEC-CORE.md §1.3",
+ "generated_by": "spec/tools/gen_vectors.py",
+ "units": "時刻はすべて flicks（1 秒 = 705600000）の整数",
+ "cases": [
+  {
+   "op": "approximately",
+   "fps": 29.97002997,
+   "expected": [
+    30000,
+    1001
+   ]
+  },
+  {
+   "op": "approximately",
+   "fps": 59.94,
+   "expected": [
+    60000,
+    1001
+   ]
+  },
+  {
+   "op": "approximately",
+   "fps": 23.976,
+   "expected": [
+    24000,
+    1001
+   ]
+  },
+  {
+   "op": "approximately",
+   "fps": 60.0,
+   "expected": [
+    60,
+    1
+   ]
+  },
+  {
+   "op": "approximately",
+   "fps": 25.0,
+   "expected": [
+    25,
+    1
+   ]
+  },
+  {
+   "op": "approximately",
+   "fps": 24.0,
+   "expected": [
+    24,
+    1
+   ]
+  },
+  {
+   "op": "approximately",
+   "fps": 119.88,
+   "expected": [
+    120000,
+    1001
+   ]
+  },
+  {
+   "op": "approximately",
+   "fps": 0.5,
+   "expected": [
+    500,
+    1000
+   ]
+  },
+  {
+   "op": "approximately",
+   "fps": 12.5,
+   "expected": [
+    12500,
+    1000
+   ]
+  },
+  {
+   "op": "approximately",
+   "fps": 1000.0,
+   "expected": [
+    1000,
+    1
+   ]
+  },
+  {
+   "op": "approximately",
+   "fps": 240.0,
+   "expected": [
+    240,
+    1
+   ]
+  },
+  {
+   "op": "approximately",
+   "fps": 0.01,
+   "expected": [
+    10,
+    1000
+   ]
+  },
+  {
+   "op": "approximately",
+   "fps": 10000.0,
+   "expected": [
+    10000,
+    1
+   ]
+  },
+  {
+   "op": "approximately",
+   "fps": 0.0,
+   "expected": null
+  },
+  {
+   "op": "approximately",
+   "fps": -30.0,
+   "expected": null
+  },
+  {
+   "op": "approximately",
+   "fps": 0.009,
+   "expected": null
+  },
+  {
+   "op": "approximately",
+   "fps": 1e-06,
+   "expected": null
+  },
+  {
+   "op": "approximately",
+   "fps": 10000.5,
+   "expected": null
+  },
+  {
+   "op": "approximately",
+   "fps": 1e+300,
+   "expected": null
+  },
+  {
+   "op": "frame_duration",
+   "rate": [
+    60,
+    1
+   ],
+   "expected": 11760000
+  },
+  {
+   "op": "frame_duration",
+   "rate": [
+    30000,
+    1001
+   ],
+   "expected": 23543520
+  },
+  {
+   "op": "frame_duration",
+   "rate": [
+    24000,
+    1001
+   ],
+   "expected": 29429400
+  },
+  {
+   "op": "frame_duration",
+   "rate": [
+    25,
+    1
+   ],
+   "expected": 28224000
+  },
+  {
+   "op": "frame_duration",
+   "rate": [
+    12500,
+    1000
+   ],
+   "expected": 56448000
+  },
+  {
+   "op": "frame_index",
+   "rate": [
+    30000,
+    1001
+   ],
+   "time": 0,
+   "expected": 0
+  },
+  {
+   "op": "frame_index",
+   "rate": [
+    30000,
+    1001
+   ],
+   "time": -1,
+   "expected": -1
+  },
+  {
+   "op": "frame_index",
+   "rate": [
+    30000,
+    1001
+   ],
+   "time": 705600000,
+   "expected": 29
+  },
+  {
+   "op": "frame_index",
+   "rate": [
+    30000,
+    1001
+   ],
+   "time": 705599999,
+   "expected": 29
+  },
+  {
+   "op": "frame_index",
+   "rate": [
+    30000,
+    1001
+   ],
+   "time": 9223372036854775807,
+   "expected": 391758413221
+  },
+  {
+   "op": "frame_index",
+   "rate": [
+    30000,
+    1001
+   ],
+   "time": -9223372036854775808,
+   "expected": -391758413222
+  },
+  {
+   "op": "time_of_frame",
+   "rate": [
+    30000,
+    1001
+   ],
+   "index": 0,
+   "expected": 0
+  },
+  {
+   "op": "time_of_frame",
+   "rate": [
+    30000,
+    1001
+   ],
+   "index": 1,
+   "expected": 23543520
+  },
+  {
+   "op": "time_of_frame",
+   "rate": [
+    30000,
+    1001
+   ],
+   "index": 30,
+   "expected": 706305600
+  },
+  {
+   "op": "time_of_frame",
+   "rate": [
+    30000,
+    1001
+   ],
+   "index": 107892,
+   "expected": 2540157459840
+  },
+  {
+   "op": "time_of_frame",
+   "rate": [
+    30000,
+    1001
+   ],
+   "index": -1,
+   "expected": -23543520
+  },
+  {
+   "op": "time_of_frame",
+   "rate": [
+    30000,
+    1001
+   ],
+   "index": 9223372036854775807,
+   "expected": 9223372036854775807
+  },
+  {
+   "op": "time_of_frame",
+   "rate": [
+    30000,
+    1001
+   ],
+   "index": -9223372036854775808,
+   "expected": -9223372036854775808
+  }
+ ]
+}

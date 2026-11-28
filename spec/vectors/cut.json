@@ -1,0 +1,687 @@
+{
+ "schema": 1,
+ "title": "カット計画とカットの適用",
+ "spec": "spec/SPEC-CORE.md §5.2",
+ "generated_by": "spec/tools/gen_vectors.py",
+ "units": "時刻はすべて flicks（1 秒 = 705600000）の整数",
+ "cases": [
+  {
+   "name": "empty list splits region",
+   "clips": [],
+   "at": 21168000000,
+   "region": [
+    7056000000,
+    42336000000
+   ],
+   "keyframes": [],
+   "snap": false,
+   "expected": {
+    "at": 21168000000,
+    "low": 7056000000,
+    "high": 42336000000,
+    "targets": [],
+    "base": [
+     7056000000,
+     42336000000
+    ],
+    "clips_after": [
+     {
+      "start": 7056000000,
+      "end": 21168000000,
+      "from": null
+     },
+     {
+      "start": 21168000000,
+      "end": 42336000000,
+      "from": null
+     }
+    ]
+   }
+  },
+  {
+   "name": "outside region",
+   "clips": [],
+   "at": 3528000000,
+   "region": [
+    7056000000,
+    42336000000
+   ],
+   "keyframes": [],
+   "snap": false,
+   "expected": null
+  },
+  {
+   "name": "registered clip split in place",
+   "clips": [
+    {
+     "id": "a",
+     "start": 0,
+     "end": 7056000000
+    },
+    {
+     "id": "b",
+     "start": 7056000000,
+     "end": 14112000000
+    }
+   ],
+   "at": 9878400000,
+   "region": [
+    0,
+    70560000000
+   ],
+   "keyframes": [],
+   "snap": false,
+   "expected": {
+    "at": 9878400000,
+    "low": 7056000000,
+    "high": 14112000000,
+    "targets": [
+     "b"
+    ],
+    "base": null,
+    "clips_after": [
+     {
+      "start": 0,
+      "end": 7056000000,
+      "from": "a"
+     },
+     {
+      "start": 7056000000,
+      "end": 9878400000,
+      "from": "b"
+     },
+     {
+      "start": 9878400000,
+      "end": 14112000000,
+      "from": null
+     }
+    ]
+   }
+  },
+  {
+   "name": "gap bounded by neighbours",
+   "clips": [
+    {
+     "id": "a",
+     "start": 7056000000,
+     "end": 14112000000
+    },
+    {
+     "id": "b",
+     "start": 35280000000,
+     "end": 42336000000
+    }
+   ],
+   "at": 21168000000,
+   "region": [
+    0,
+    70560000000
+   ],
+   "keyframes": [],
+   "snap": false,
+   "expected": {
+    "at": 21168000000,
+    "low": 14112000000,
+    "high": 35280000000,
+    "targets": [],
+    "base": [
+     14112000000,
+     35280000000
+    ],
+    "clips_after": [
+     {
+      "start": 7056000000,
+      "end": 14112000000,
+      "from": "a"
+     },
+     {
+      "start": 35280000000,
+      "end": 42336000000,
+      "from": "b"
+     },
+     {
+      "start": 14112000000,
+      "end": 21168000000,
+      "from": null
+     },
+     {
+      "start": 21168000000,
+      "end": 35280000000,
+      "from": null
+     }
+    ]
+   }
+  },
+  {
+   "name": "gap after last clip",
+   "clips": [
+    {
+     "id": "a",
+     "start": 7056000000,
+     "end": 14112000000
+    },
+    {
+     "id": "b",
+     "start": 35280000000,
+     "end": 42336000000
+    }
+   ],
+   "at": 56448000000,
+   "region": [
+    0,
+    70560000000
+   ],
+   "keyframes": [],
+   "snap": false,
+   "expected": {
+    "at": 56448000000,
+    "low": 42336000000,
+    "high": 70560000000,
+    "targets": [],
+    "base": [
+     42336000000,
+     70560000000
+    ],
+    "clips_after": [
+     {
+      "start": 7056000000,
+      "end": 14112000000,
+      "from": "a"
+     },
+     {
+      "start": 35280000000,
+      "end": 42336000000,
+      "from": "b"
+     },
+     {
+      "start": 42336000000,
+      "end": 56448000000,
+      "from": null
+     },
+     {
+      "start": 56448000000,
+      "end": 70560000000,
+      "from": null
+     }
+    ]
+   }
+  },
+  {
+   "name": "edge cannot be cut",
+   "clips": [
+    {
+     "id": "a",
+     "start": 0,
+     "end": 7056000000
+    },
+    {
+     "id": "b",
+     "start": 7056000000,
+     "end": 14112000000
+    }
+   ],
+   "at": 7056000000,
+   "region": [
+    0,
+    14112000000
+   ],
+   "keyframes": [],
+   "snap": false,
+   "expected": null
+  },
+  {
+   "name": "near edge cannot be cut",
+   "clips": [
+    {
+     "id": "a",
+     "start": 0,
+     "end": 7056000000
+    },
+    {
+     "id": "b",
+     "start": 7056000000,
+     "end": 14112000000
+    }
+   ],
+   "at": 7073640000,
+   "region": [
+    0,
+    14112000000
+   ],
+   "keyframes": [],
+   "snap": false,
+   "expected": null
+  },
+  {
+   "name": "snap stays inside target",
+   "clips": [
+    {
+     "id": "c",
+     "start": 7056000000,
+     "end": 14112000000
+    }
+   ],
+   "at": 12700800000,
+   "region": [
+    0,
+    21168000000
+   ],
+   "keyframes": [
+    0,
+    2822400000,
+    9172800000,
+    14817600000
+   ],
+   "snap": true,
+   "expected": {
+    "at": 9172800000,
+    "low": 7056000000,
+    "high": 14112000000,
+    "targets": [
+     "c"
+    ],
+    "base": null,
+    "clips_after": [
+     {
+      "start": 7056000000,
+      "end": 9172800000,
+      "from": "c"
+     },
+     {
+      "start": 9172800000,
+      "end": 14112000000,
+      "from": null
+     }
+    ]
+   }
+  },
+  {
+   "name": "no keyframe inside keeps click",
+   "clips": [
+    {
+     "id": "c",
+     "start": 3528000000,
+     "end": 8467200000
+    }
+   ],
+   "at": 5644800000,
+   "region": [
+    0,
+    21168000000
+   ],
+   "keyframes": [
+    0,
+    2822400000,
+    9172800000,
+    14817600000
+   ],
+   "snap": true,
+   "expected": {
+    "at": 5644800000,
+    "low": 3528000000,
+    "high": 8467200000,
+    "targets": [
+     "c"
+    ],
+    "base": null,
+    "clips_after": [
+     {
+      "start": 3528000000,
+      "end": 5644800000,
+      "from": "c"
+     },
+     {
+      "start": 5644800000,
+      "end": 8467200000,
+      "from": null
+     }
+    ]
+   }
+  },
+  {
+   "name": "snap disabled ignores keyframes",
+   "clips": [
+    {
+     "id": "c",
+     "start": 7056000000,
+     "end": 14112000000
+    }
+   ],
+   "at": 12700800000,
+   "region": [
+    0,
+    21168000000
+   ],
+   "keyframes": [
+    0,
+    2822400000,
+    9172800000,
+    14817600000
+   ],
+   "snap": false,
+   "expected": {
+    "at": 12700800000,
+    "low": 7056000000,
+    "high": 14112000000,
+    "targets": [
+     "c"
+    ],
+    "base": null,
+    "clips_after": [
+     {
+      "start": 7056000000,
+      "end": 12700800000,
+      "from": "c"
+     },
+     {
+      "start": 12700800000,
+      "end": 14112000000,
+      "from": null
+     }
+    ]
+   }
+  },
+  {
+   "name": "keyframe farther than tolerance",
+   "clips": [],
+   "at": 21168000000,
+   "region": [
+    0,
+    70560000000
+   ],
+   "keyframes": [
+    0,
+    42336000000
+   ],
+   "snap": true,
+   "expected": {
+    "at": 21168000000,
+    "low": 0,
+    "high": 70560000000,
+    "targets": [],
+    "base": [
+     0,
+     70560000000
+    ],
+    "clips_after": [
+     {
+      "start": 0,
+      "end": 21168000000,
+      "from": null
+     },
+     {
+      "start": 21168000000,
+      "end": 70560000000,
+      "from": null
+     }
+    ]
+   }
+  },
+  {
+   "name": "overlapping clips split together",
+   "clips": [
+    {
+     "id": "a",
+     "start": 0,
+     "end": 28224000000
+    },
+    {
+     "id": "b",
+     "start": 14112000000,
+     "end": 42336000000
+    }
+   ],
+   "at": 21168000000,
+   "region": [
+    0,
+    70560000000
+   ],
+   "keyframes": [],
+   "snap": false,
+   "expected": {
+    "at": 21168000000,
+    "low": 14112000000,
+    "high": 28224000000,
+    "targets": [
+     "a",
+     "b"
+    ],
+    "base": null,
+    "clips_after": [
+     {
+      "start": 0,
+      "end": 21168000000,
+      "from": "a"
+     },
+     {
+      "start": 21168000000,
+      "end": 28224000000,
+      "from": null
+     },
+     {
+      "start": 14112000000,
+      "end": 21168000000,
+      "from": "b"
+     },
+     {
+      "start": 21168000000,
+      "end": 42336000000,
+      "from": null
+     }
+    ]
+   }
+  },
+  {
+   "name": "minimum remainder at start",
+   "clips": [],
+   "at": 35280000,
+   "region": [
+    0,
+    7056000000
+   ],
+   "keyframes": [],
+   "snap": false,
+   "expected": {
+    "at": 35280000,
+    "low": 0,
+    "high": 7056000000,
+    "targets": [],
+    "base": [
+     0,
+     7056000000
+    ],
+    "clips_after": [
+     {
+      "start": 0,
+      "end": 35280000,
+      "from": null
+     },
+     {
+      "start": 35280000,
+      "end": 7056000000,
+      "from": null
+     }
+    ]
+   }
+  },
+  {
+   "name": "just under minimum at start",
+   "clips": [],
+   "at": 35279999,
+   "region": [
+    0,
+    7056000000
+   ],
+   "keyframes": [],
+   "snap": false,
+   "expected": null
+  },
+  {
+   "name": "minimum remainder at end",
+   "clips": [],
+   "at": 7020720000,
+   "region": [
+    0,
+    7056000000
+   ],
+   "keyframes": [],
+   "snap": false,
+   "expected": {
+    "at": 7020720000,
+    "low": 0,
+    "high": 7056000000,
+    "targets": [],
+    "base": [
+     0,
+     7056000000
+    ],
+    "clips_after": [
+     {
+      "start": 0,
+      "end": 7020720000,
+      "from": null
+     },
+     {
+      "start": 7020720000,
+      "end": 7056000000,
+      "from": null
+     }
+    ]
+   }
+  },
+  {
+   "name": "tiny region",
+   "clips": [],
+   "at": 28224000,
+   "region": [
+    0,
+    56448000
+   ],
+   "keyframes": [],
+   "snap": false,
+   "expected": null
+  },
+  {
+   "name": "empty region",
+   "clips": [],
+   "at": 0,
+   "region": [
+    0,
+    0
+   ],
+   "keyframes": [],
+   "snap": false,
+   "expected": null
+  },
+  {
+   "name": "time at int64 max",
+   "clips": [],
+   "at": 9223372036854775807,
+   "region": [
+    0,
+    7056000000
+   ],
+   "keyframes": [],
+   "snap": false,
+   "expected": null
+  },
+  {
+   "name": "extreme clip range",
+   "clips": [
+    {
+     "id": "x",
+     "start": -9223372036854775808,
+     "end": 9223372036854775807
+    }
+   ],
+   "at": 3528000000,
+   "region": [
+    0,
+    7056000000
+   ],
+   "keyframes": [],
+   "snap": false,
+   "expected": {
+    "at": 3528000000,
+    "low": -9223372036854775808,
+    "high": 9223372036854775807,
+    "targets": [
+     "x"
+    ],
+    "base": null,
+    "clips_after": [
+     {
+      "start": -9223372036854775808,
+      "end": 3528000000,
+      "from": "x"
+     },
+     {
+      "start": 3528000000,
+      "end": 9223372036854775807,
+      "from": null
+     }
+    ]
+   }
+  },
+  {
+   "name": "continuous cutting from whole video",
+   "sequence": [
+    {
+     "at": 21168000000,
+     "ranges_after": [
+      [
+       0,
+       21168000000
+      ],
+      [
+       21168000000,
+       42336000000
+      ]
+     ]
+    },
+    {
+     "at": 7056000000,
+     "ranges_after": [
+      [
+       0,
+       7056000000
+      ],
+      [
+       7056000000,
+       21168000000
+      ],
+      [
+       21168000000,
+       42336000000
+      ]
+     ]
+    },
+    {
+     "at": 35280000000,
+     "ranges_after": [
+      [
+       0,
+       7056000000
+      ],
+      [
+       7056000000,
+       21168000000
+      ],
+      [
+       21168000000,
+       35280000000
+      ],
+      [
+       35280000000,
+       42336000000
+      ]
+     ]
+    }
+   ],
+   "region": [
+    0,
+    42336000000
+   ]
+  }
+ ]
+}
