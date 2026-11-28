@@ -143,5 +143,6 @@ I / O をキーフレームに吸着させておけば、常にフレーム一�
 | [`ARCHITECTURE.md`](ARCHITECTURE.md) | 設計（時間の表現・メディアエンジン・描画・書き出し・並行性） |
 | [`REBUILD_PLAN.md`](REBUILD_PLAN.md) | 再開発の計画・検証結果・実測性能・未確認項目 |
 | [`MIGRATION.md`](MIGRATION.md) | 旧 Python 版との機能対応・挙動の違い・データ互換性 |
+| [`spec/SPEC-CORE.md`](spec/SPEC-CORE.md) | macOS 版と Windows 版で共通の編集モデルの仕様と、両方のテストが読むベクタ（`spec/vectors`） |
 
 旧 Python 版（Tkinter + OpenCV + FFmpeg）のコードは撤去しました。git の履歴（コミット `5e8df66` まで）に残っています。

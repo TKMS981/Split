@@ -1,0 +1,327 @@
+{
+ "schema": 1,
+ "title": "MediaTime の変換と演算（あふれは上限・下限に止める）",
+ "spec": "spec/SPEC-CORE.md §1",
+ "generated_by": "spec/tools/gen_vectors.py",
+ "units": "時刻はすべて flicks（1 秒 = 705600000）の整数",
+ "cases": [
+  {
+   "op": "from_seconds",
+   "seconds": 0.0,
+   "expected": 0
+  },
+  {
+   "op": "from_seconds",
+   "seconds": 1.5,
+   "expected": 1058400000
+  },
+  {
+   "op": "from_seconds",
+   "seconds": -1.5,
+   "expected": -1058400000
+  },
+  {
+   "op": "from_seconds",
+   "seconds": 0.3333333333333333,
+   "expected": 235200000
+  },
+  {
+   "op": "from_seconds",
+   "seconds": 2.5e-09,
+   "expected": 2
+  },
+  {
+   "op": "from_seconds",
+   "seconds": 59.9996,
+   "expected": 42335717760
+  },
+  {
+   "op": "from_seconds",
+   "seconds": 13000000000.0,
+   "expected": 9172800000000000000
+  },
+  {
+   "op": "from_seconds",
+   "seconds": -13000000000.0,
+   "expected": -9172800000000000000
+  },
+  {
+   "op": "from_seconds",
+   "seconds": 1e+300,
+   "expected": 9223372036854775807
+  },
+  {
+   "op": "from_value",
+   "value": 1001,
+   "timescale": 30000,
+   "expected": 23543520
+  },
+  {
+   "op": "from_value",
+   "value": 1,
+   "timescale": 90000,
+   "expected": 7840
+  },
+  {
+   "op": "from_value",
+   "value": -3,
+   "timescale": 2,
+   "expected": -1058400000
+  },
+  {
+   "op": "from_value",
+   "value": 1,
+   "timescale": 3,
+   "expected": 235200000
+  },
+  {
+   "op": "from_value",
+   "value": -1,
+   "timescale": 3,
+   "expected": -235200000
+  },
+  {
+   "op": "from_value",
+   "value": 9223372036854775807,
+   "timescale": 1,
+   "expected": 9223372036854775807
+  },
+  {
+   "op": "from_value",
+   "value": -9223372036854775808,
+   "timescale": 1,
+   "expected": -9223372036854775808
+  },
+  {
+   "op": "from_value",
+   "value": 5,
+   "timescale": 0,
+   "expected": 0
+  },
+  {
+   "op": "from_value",
+   "value": 5,
+   "timescale": -1,
+   "expected": 0
+  },
+  {
+   "op": "to_value",
+   "flicks": 1411200000,
+   "timescale": 600,
+   "expected": 1200
+  },
+  {
+   "op": "to_value",
+   "flicks": 1058400000,
+   "timescale": 90000,
+   "expected": 135000
+  },
+  {
+   "op": "to_value",
+   "flicks": 7840,
+   "timescale": 90000,
+   "expected": 1
+  },
+  {
+   "op": "to_value",
+   "flicks": 9223372036854775807,
+   "timescale": 2147483647,
+   "expected": 9223372036854775807
+  },
+  {
+   "op": "to_value",
+   "flicks": -9223372036854775808,
+   "timescale": 2147483647,
+   "expected": -9223372036854775808
+  },
+  {
+   "op": "to_value",
+   "flicks": 1411200000,
+   "timescale": 0,
+   "expected": 0
+  },
+  {
+   "op": "add",
+   "a": 705600000,
+   "b": 1411200000,
+   "expected": 2116800000
+  },
+  {
+   "op": "sub",
+   "a": 705600000,
+   "b": 1411200000,
+   "expected": -705600000
+  },
+  {
+   "op": "add",
+   "a": 9223372036854775807,
+   "b": 1,
+   "expected": 9223372036854775807
+  },
+  {
+   "op": "sub",
+   "a": 9223372036854775807,
+   "b": 1,
+   "expected": 9223372036854775806
+  },
+  {
+   "op": "add",
+   "a": -9223372036854775808,
+   "b": -1,
+   "expected": -9223372036854775808
+  },
+  {
+   "op": "sub",
+   "a": -9223372036854775808,
+   "b": -1,
+   "expected": -9223372036854775807
+  },
+  {
+   "op": "add",
+   "a": 9223372036854775807,
+   "b": -9223372036854775808,
+   "expected": -1
+  },
+  {
+   "op": "sub",
+   "a": 9223372036854775807,
+   "b": -9223372036854775808,
+   "expected": 9223372036854775807
+  },
+  {
+   "op": "add",
+   "a": -9223372036854775808,
+   "b": -9223372036854775808,
+   "expected": -9223372036854775808
+  },
+  {
+   "op": "sub",
+   "a": -9223372036854775808,
+   "b": -9223372036854775808,
+   "expected": 0
+  },
+  {
+   "op": "neg",
+   "a": 705600000,
+   "expected": -705600000
+  },
+  {
+   "op": "neg",
+   "a": 0,
+   "expected": 0
+  },
+  {
+   "op": "neg",
+   "a": -9223372036854775808,
+   "expected": 9223372036854775807
+  },
+  {
+   "op": "neg",
+   "a": 9223372036854775807,
+   "expected": -9223372036854775807
+  },
+  {
+   "op": "mul",
+   "a": 705600000,
+   "b": 3,
+   "expected": 2116800000
+  },
+  {
+   "op": "mul",
+   "a": 9223372036854775807,
+   "b": 2,
+   "expected": 9223372036854775807
+  },
+  {
+   "op": "mul",
+   "a": 9223372036854775807,
+   "b": -2,
+   "expected": -9223372036854775808
+  },
+  {
+   "op": "mul",
+   "a": -9223372036854775808,
+   "b": -1,
+   "expected": 9223372036854775807
+  },
+  {
+   "op": "mul",
+   "a": -5,
+   "b": 0,
+   "expected": 0
+  },
+  {
+   "op": "div",
+   "a": 2116800000,
+   "b": 2,
+   "expected": 1058400000
+  },
+  {
+   "op": "div",
+   "a": -7,
+   "b": 2,
+   "expected": -3
+  },
+  {
+   "op": "div",
+   "a": -9223372036854775808,
+   "b": -1,
+   "expected": 9223372036854775807
+  },
+  {
+   "op": "milliseconds",
+   "value": 1,
+   "expected": 705600
+  },
+  {
+   "op": "milliseconds",
+   "value": 50,
+   "expected": 35280000
+  },
+  {
+   "op": "milliseconds",
+   "value": -50,
+   "expected": -35280000
+  },
+  {
+   "op": "milliseconds",
+   "value": 9223372036854775807,
+   "expected": 9223372036854775807
+  },
+  {
+   "op": "milliseconds",
+   "value": -9223372036854775808,
+   "expected": -9223372036854775808
+  },
+  {
+   "op": "microseconds",
+   "value": 1,
+   "expected": 705
+  },
+  {
+   "op": "microseconds",
+   "value": -1,
+   "expected": -705
+  },
+  {
+   "op": "microseconds",
+   "value": 1000000,
+   "expected": 705600000
+  },
+  {
+   "op": "microseconds",
+   "value": 14400000000,
+   "expected": 10160640000000
+  },
+  {
+   "op": "microseconds",
+   "value": 9223372036854775807,
+   "expected": 9223372036854775807
+  },
+  {
+   "op": "microseconds",
+   "value": -9223372036854775808,
+   "expected": -9223372036854775808
+  }
+ ]
+}

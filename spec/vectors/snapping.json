@@ -1,0 +1,121 @@
+{
+ "schema": 1,
+ "title": "最寄りのキーフレーム",
+ "spec": "spec/SPEC-CORE.md §5.3",
+ "generated_by": "spec/tools/gen_vectors.py",
+ "units": "時刻はすべて flicks（1 秒 = 705600000）の整数",
+ "cases": [
+  {
+   "keyframes": [
+    0,
+    2822400000,
+    9172800000,
+    14817600000
+   ],
+   "time": 12700800000,
+   "tolerance": null,
+   "low": null,
+   "high": null,
+   "expected": 14817600000
+  },
+  {
+   "keyframes": [
+    0,
+    2822400000,
+    9172800000,
+    14817600000
+   ],
+   "time": 11995200000,
+   "tolerance": null,
+   "low": null,
+   "high": null,
+   "expected": 14817600000
+  },
+  {
+   "keyframes": [
+    0,
+    2822400000,
+    9172800000,
+    14817600000
+   ],
+   "time": 12700800000,
+   "tolerance": 3528000000,
+   "low": 7056000000,
+   "high": 14112000000,
+   "expected": 9172800000
+  },
+  {
+   "keyframes": [
+    0,
+    2822400000,
+    9172800000,
+    14817600000
+   ],
+   "time": 5997600000,
+   "tolerance": null,
+   "low": null,
+   "high": null,
+   "expected": 9172800000
+  },
+  {
+   "keyframes": [
+    0,
+    2822400000,
+    9172800000,
+    14817600000
+   ],
+   "time": 21168000000,
+   "tolerance": 3528000000,
+   "low": null,
+   "high": null,
+   "expected": null
+  },
+  {
+   "keyframes": [
+    0,
+    2822400000,
+    9172800000,
+    14817600000
+   ],
+   "time": -705600000,
+   "tolerance": null,
+   "low": null,
+   "high": null,
+   "expected": 0
+  },
+  {
+   "keyframes": [
+    0,
+    2822400000,
+    9172800000,
+    14817600000
+   ],
+   "time": 3528000000,
+   "tolerance": null,
+   "low": 3528000000,
+   "high": 8467200000,
+   "expected": null
+  },
+  {
+   "keyframes": [
+    0,
+    2822400000,
+    9172800000,
+    14817600000
+   ],
+   "time": 3528000000,
+   "tolerance": null,
+   "low": 9878400000,
+   "high": 14112000000,
+   "expected": null
+  },
+  {
+   "keyframes": [],
+   "time": 705600000,
+   "tolerance": null,
+   "low": null,
+   "high": null,
+   "expected": null
+  }
+ ]
+}

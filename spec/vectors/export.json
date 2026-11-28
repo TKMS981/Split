@@ -1,0 +1,868 @@
+{
+ "schema": 1,
+ "title": "書き出し方式の判定・切り抜き・拡張子",
+ "spec": "spec/SPEC-CORE.md §6.2",
+ "generated_by": "spec/tools/gen_vectors.py",
+ "units": "時刻はすべて flicks（1 秒 = 705600000）の整数",
+ "cases": [
+  {
+   "op": "segment",
+   "start": 1411200000,
+   "end": 2116800000,
+   "keyframes": [
+    0,
+    1411200000,
+    2822400000
+   ],
+   "settings": {},
+   "capability": null,
+   "expected": {
+    "method": "passthrough_exact",
+    "start": 1411200000,
+    "end": 2116800000
+   }
+  },
+  {
+   "op": "segment",
+   "start": 1764000000,
+   "end": 2469600000,
+   "keyframes": [
+    0,
+    1411200000,
+    2822400000
+   ],
+   "settings": {},
+   "capability": null,
+   "expected": {
+    "method": "passthrough_rounded",
+    "shift": 352800000,
+    "start": 1411200000,
+    "end": 2469600000
+   }
+  },
+  {
+   "op": "segment",
+   "start": 0,
+   "end": 705600000,
+   "keyframes": [
+    0,
+    1411200000,
+    2822400000
+   ],
+   "settings": {},
+   "capability": null,
+   "expected": {
+    "method": "passthrough_exact",
+    "start": 0,
+    "end": 705600000
+   }
+  },
+  {
+   "op": "segment",
+   "start": 1411200000,
+   "end": 2116800000,
+   "keyframes": [
+    0,
+    1411200000,
+    2822400000
+   ],
+   "settings": {
+    "cut_accuracy": "exact"
+   },
+   "capability": null,
+   "expected": {
+    "method": "passthrough_exact",
+    "start": 1411200000,
+    "end": 2116800000
+   }
+  },
+  {
+   "op": "segment",
+   "start": 1764000000,
+   "end": 2469600000,
+   "keyframes": [
+    0,
+    1411200000,
+    2822400000
+   ],
+   "settings": {
+    "cut_accuracy": "exact"
+   },
+   "capability": null,
+   "expected": {
+    "method": "reencode",
+    "reason": "start_off_keyframe",
+    "start": 1764000000,
+    "end": 2469600000
+   }
+  },
+  {
+   "op": "segment",
+   "start": 0,
+   "end": 705600000,
+   "keyframes": [
+    0,
+    1411200000,
+    2822400000
+   ],
+   "settings": {
+    "cut_accuracy": "exact"
+   },
+   "capability": null,
+   "expected": {
+    "method": "passthrough_exact",
+    "start": 0,
+    "end": 705600000
+   }
+  },
+  {
+   "op": "segment",
+   "start": 1411200000,
+   "end": 2116800000,
+   "keyframes": [
+    0,
+    1411200000,
+    2822400000
+   ],
+   "settings": {
+    "stream_copy": false
+   },
+   "capability": null,
+   "expected": {
+    "method": "reencode",
+    "reason": "stream_copy_off",
+    "start": 1411200000,
+    "end": 2116800000
+   }
+  },
+  {
+   "op": "segment",
+   "start": 1764000000,
+   "end": 2469600000,
+   "keyframes": [
+    0,
+    1411200000,
+    2822400000
+   ],
+   "settings": {
+    "stream_copy": false
+   },
+   "capability": null,
+   "expected": {
+    "method": "reencode",
+    "reason": "stream_copy_off",
+    "start": 1764000000,
+    "end": 2469600000
+   }
+  },
+  {
+   "op": "segment",
+   "start": 0,
+   "end": 705600000,
+   "keyframes": [
+    0,
+    1411200000,
+    2822400000
+   ],
+   "settings": {
+    "stream_copy": false
+   },
+   "capability": null,
+   "expected": {
+    "method": "reencode",
+    "reason": "stream_copy_off",
+    "start": 0,
+    "end": 705600000
+   }
+  },
+  {
+   "op": "segment",
+   "start": 1411200000,
+   "end": 2116800000,
+   "keyframes": [
+    0,
+    1411200000,
+    2822400000
+   ],
+   "settings": {
+    "audio_mode": "audio_wav"
+   },
+   "capability": null,
+   "expected": {
+    "method": "reencode",
+    "reason": "wav_conversion",
+    "start": 1411200000,
+    "end": 2116800000
+   }
+  },
+  {
+   "op": "segment",
+   "start": 1764000000,
+   "end": 2469600000,
+   "keyframes": [
+    0,
+    1411200000,
+    2822400000
+   ],
+   "settings": {
+    "audio_mode": "audio_wav"
+   },
+   "capability": null,
+   "expected": {
+    "method": "reencode",
+    "reason": "wav_conversion",
+    "start": 1764000000,
+    "end": 2469600000
+   }
+  },
+  {
+   "op": "segment",
+   "start": 0,
+   "end": 705600000,
+   "keyframes": [
+    0,
+    1411200000,
+    2822400000
+   ],
+   "settings": {
+    "audio_mode": "audio_wav"
+   },
+   "capability": null,
+   "expected": {
+    "method": "reencode",
+    "reason": "wav_conversion",
+    "start": 0,
+    "end": 705600000
+   }
+  },
+  {
+   "op": "segment",
+   "start": 1411200000,
+   "end": 2116800000,
+   "keyframes": [
+    0,
+    1411200000,
+    2822400000
+   ],
+   "settings": {
+    "audio_mode": "audio_mp3"
+   },
+   "capability": null,
+   "expected": {
+    "method": "reencode",
+    "reason": "audio_conversion",
+    "start": 1411200000,
+    "end": 2116800000
+   }
+  },
+  {
+   "op": "segment",
+   "start": 1764000000,
+   "end": 2469600000,
+   "keyframes": [
+    0,
+    1411200000,
+    2822400000
+   ],
+   "settings": {
+    "audio_mode": "audio_mp3"
+   },
+   "capability": null,
+   "expected": {
+    "method": "reencode",
+    "reason": "audio_conversion",
+    "start": 1764000000,
+    "end": 2469600000
+   }
+  },
+  {
+   "op": "segment",
+   "start": 0,
+   "end": 705600000,
+   "keyframes": [
+    0,
+    1411200000,
+    2822400000
+   ],
+   "settings": {
+    "audio_mode": "audio_mp3"
+   },
+   "capability": null,
+   "expected": {
+    "method": "reencode",
+    "reason": "audio_conversion",
+    "start": 0,
+    "end": 705600000
+   }
+  },
+  {
+   "op": "segment",
+   "start": 1411200000,
+   "end": 2116800000,
+   "keyframes": [
+    0,
+    1411200000,
+    2822400000
+   ],
+   "settings": {
+    "video_preset": "gif"
+   },
+   "capability": null,
+   "expected": {
+    "method": "reencode",
+    "reason": "gif_conversion",
+    "start": 1411200000,
+    "end": 2116800000
+   }
+  },
+  {
+   "op": "segment",
+   "start": 1764000000,
+   "end": 2469600000,
+   "keyframes": [
+    0,
+    1411200000,
+    2822400000
+   ],
+   "settings": {
+    "video_preset": "gif"
+   },
+   "capability": null,
+   "expected": {
+    "method": "reencode",
+    "reason": "gif_conversion",
+    "start": 1764000000,
+    "end": 2469600000
+   }
+  },
+  {
+   "op": "segment",
+   "start": 0,
+   "end": 705600000,
+   "keyframes": [
+    0,
+    1411200000,
+    2822400000
+   ],
+   "settings": {
+    "video_preset": "gif"
+   },
+   "capability": null,
+   "expected": {
+    "method": "reencode",
+    "reason": "gif_conversion",
+    "start": 0,
+    "end": 705600000
+   }
+  },
+  {
+   "op": "segment",
+   "start": 1411200000,
+   "end": 2116800000,
+   "keyframes": [
+    0,
+    1411200000,
+    2822400000
+   ],
+   "settings": {
+    "video_preset": "p720"
+   },
+   "capability": null,
+   "expected": {
+    "method": "reencode",
+    "reason": "resolution_change",
+    "start": 1411200000,
+    "end": 2116800000
+   }
+  },
+  {
+   "op": "segment",
+   "start": 1764000000,
+   "end": 2469600000,
+   "keyframes": [
+    0,
+    1411200000,
+    2822400000
+   ],
+   "settings": {
+    "video_preset": "p720"
+   },
+   "capability": null,
+   "expected": {
+    "method": "reencode",
+    "reason": "resolution_change",
+    "start": 1764000000,
+    "end": 2469600000
+   }
+  },
+  {
+   "op": "segment",
+   "start": 0,
+   "end": 705600000,
+   "keyframes": [
+    0,
+    1411200000,
+    2822400000
+   ],
+   "settings": {
+    "video_preset": "p720"
+   },
+   "capability": null,
+   "expected": {
+    "method": "reencode",
+    "reason": "resolution_change",
+    "start": 0,
+    "end": 705600000
+   }
+  },
+  {
+   "op": "segment",
+   "start": 1411200000,
+   "end": 2116800000,
+   "keyframes": [
+    0,
+    1411200000,
+    2822400000
+   ],
+   "settings": {
+    "crop": [
+     0.1,
+     0.1,
+     0.5,
+     0.5
+    ]
+   },
+   "capability": null,
+   "expected": {
+    "method": "reencode",
+    "reason": "crop",
+    "start": 1411200000,
+    "end": 2116800000
+   }
+  },
+  {
+   "op": "segment",
+   "start": 1764000000,
+   "end": 2469600000,
+   "keyframes": [
+    0,
+    1411200000,
+    2822400000
+   ],
+   "settings": {
+    "crop": [
+     0.1,
+     0.1,
+     0.5,
+     0.5
+    ]
+   },
+   "capability": null,
+   "expected": {
+    "method": "reencode",
+    "reason": "crop",
+    "start": 1764000000,
+    "end": 2469600000
+   }
+  },
+  {
+   "op": "segment",
+   "start": 0,
+   "end": 705600000,
+   "keyframes": [
+    0,
+    1411200000,
+    2822400000
+   ],
+   "settings": {
+    "crop": [
+     0.1,
+     0.1,
+     0.5,
+     0.5
+    ]
+   },
+   "capability": null,
+   "expected": {
+    "method": "reencode",
+    "reason": "crop",
+    "start": 0,
+    "end": 705600000
+   }
+  },
+  {
+   "op": "segment",
+   "start": 1411200000,
+   "end": 2116800000,
+   "keyframes": [
+    0,
+    1411200000,
+    2822400000
+   ],
+   "settings": {
+    "audio_mode": "audio_aac",
+    "crop": [
+     0.1,
+     0.1,
+     0.5,
+     0.5
+    ]
+   },
+   "capability": null,
+   "expected": {
+    "method": "reencode",
+    "reason": "audio_conversion",
+    "start": 1411200000,
+    "end": 2116800000
+   }
+  },
+  {
+   "op": "segment",
+   "start": 1764000000,
+   "end": 2469600000,
+   "keyframes": [
+    0,
+    1411200000,
+    2822400000
+   ],
+   "settings": {
+    "audio_mode": "audio_aac",
+    "crop": [
+     0.1,
+     0.1,
+     0.5,
+     0.5
+    ]
+   },
+   "capability": null,
+   "expected": {
+    "method": "reencode",
+    "reason": "audio_conversion",
+    "start": 1764000000,
+    "end": 2469600000
+   }
+  },
+  {
+   "op": "segment",
+   "start": 0,
+   "end": 705600000,
+   "keyframes": [
+    0,
+    1411200000,
+    2822400000
+   ],
+   "settings": {
+    "audio_mode": "audio_aac",
+    "crop": [
+     0.1,
+     0.1,
+     0.5,
+     0.5
+    ]
+   },
+   "capability": null,
+   "expected": {
+    "method": "reencode",
+    "reason": "audio_conversion",
+    "start": 0,
+    "end": 705600000
+   }
+  },
+  {
+   "op": "segment",
+   "start": 705600000,
+   "end": 1411200000,
+   "keyframes": [],
+   "settings": {},
+   "capability": null,
+   "expected": {
+    "method": "reencode",
+    "reason": "no_keyframe_info",
+    "start": 705600000,
+    "end": 1411200000
+   }
+  },
+  {
+   "op": "segment",
+   "start": 0,
+   "end": 1411200000,
+   "keyframes": [],
+   "settings": {},
+   "capability": null,
+   "expected": {
+    "method": "passthrough_exact",
+    "start": 0,
+    "end": 1411200000
+   }
+  },
+  {
+   "op": "segment",
+   "start": 1411200000,
+   "end": 2116800000,
+   "keyframes": [
+    0,
+    1411200000,
+    2822400000
+   ],
+   "settings": {},
+   "capability": "container_incompatible",
+   "expected": {
+    "method": "reencode",
+    "reason": "container_incompatible",
+    "start": 1411200000,
+    "end": 2116800000
+   }
+  },
+  {
+   "op": "output",
+   "segments": [
+    {
+     "start": 1411200000,
+     "end": 2116800000,
+     "keyframes": [
+      0,
+      1411200000,
+      2822400000
+     ]
+    },
+    {
+     "start": 3175200000,
+     "end": 3528000000,
+     "keyframes": [
+      0,
+      1411200000,
+      2822400000
+     ]
+    }
+   ],
+   "settings": {},
+   "capability": null,
+   "expected": {
+    "method": "passthrough_rounded",
+    "segments": [
+     {
+      "start": 1411200000,
+      "end": 2116800000
+     },
+     {
+      "start": 2822400000,
+      "end": 3528000000
+     }
+    ],
+    "shift": 352800000
+   }
+  },
+  {
+   "op": "output",
+   "segments": [
+    {
+     "start": 1587600000,
+     "end": 2116800000,
+     "keyframes": [
+      0,
+      1411200000,
+      2822400000
+     ]
+    },
+    {
+     "start": 3175200000,
+     "end": 3528000000,
+     "keyframes": [
+      0,
+      1411200000,
+      2822400000
+     ]
+    }
+   ],
+   "settings": {},
+   "capability": null,
+   "expected": {
+    "method": "passthrough_rounded",
+    "segments": [
+     {
+      "start": 1411200000,
+      "end": 2116800000
+     },
+     {
+      "start": 2822400000,
+      "end": 3528000000
+     }
+    ],
+    "shift": 352800000
+   }
+  },
+  {
+   "op": "output",
+   "segments": [
+    {
+     "start": 1411200000,
+     "end": 2116800000,
+     "keyframes": [
+      0,
+      1411200000,
+      2822400000
+     ]
+    },
+    {
+     "start": 705600000,
+     "end": 1411200000,
+     "keyframes": []
+    }
+   ],
+   "settings": {},
+   "capability": null,
+   "expected": {
+    "method": "reencode",
+    "reason": "no_keyframe_info",
+    "segments": [
+     {
+      "start": 1411200000,
+      "end": 2116800000
+     },
+     {
+      "start": 705600000,
+      "end": 1411200000
+     }
+    ]
+   }
+  },
+  {
+   "op": "pixel_rect",
+   "crop": [
+    0.1,
+    0.1,
+    0.5,
+    0.5
+   ],
+   "width": 1920,
+   "height": 1080,
+   "expected": {
+    "x": 192,
+    "y": 108,
+    "width": 960,
+    "height": 540
+   }
+  },
+  {
+   "op": "pixel_rect",
+   "crop": [
+    0,
+    0,
+    1,
+    1
+   ],
+   "width": 1920,
+   "height": 1080,
+   "expected": null
+  },
+  {
+   "op": "pixel_rect",
+   "crop": [
+    0.999,
+    0.999,
+    0.001,
+    0.001
+   ],
+   "width": 1920,
+   "height": 1080,
+   "expected": {
+    "x": 1918,
+    "y": 1078,
+    "width": 2,
+    "height": 2
+   }
+  },
+  {
+   "op": "pixel_rect",
+   "crop": [
+    0.1,
+    0.2,
+    0.3,
+    0.4
+   ],
+   "width": 1,
+   "height": 1,
+   "expected": null
+  },
+  {
+   "op": "pixel_rect",
+   "crop": [
+    0.25,
+    0.25,
+    0.5,
+    0.5
+   ],
+   "width": 0,
+   "height": 1080,
+   "expected": null
+  },
+  {
+   "op": "pixel_rect",
+   "crop": [
+    0.3333,
+    0.3333,
+    0.3333,
+    0.3333
+   ],
+   "width": 1279,
+   "height": 719,
+   "expected": {
+    "x": 426,
+    "y": 240,
+    "width": 426,
+    "height": 240
+   }
+  },
+  {
+   "op": "output_extension",
+   "settings": {},
+   "source_extension": ".MOV",
+   "expected": ".mov"
+  },
+  {
+   "op": "output_extension",
+   "settings": {},
+   "source_extension": "mp4",
+   "expected": ".mp4"
+  },
+  {
+   "op": "output_extension",
+   "settings": {},
+   "source_extension": "",
+   "expected": ".mp4"
+  },
+  {
+   "op": "output_extension",
+   "settings": {
+    "container": "webm"
+   },
+   "source_extension": ".mp4",
+   "expected": ".webm"
+  },
+  {
+   "op": "output_extension",
+   "settings": {
+    "video_preset": "gif"
+   },
+   "source_extension": ".mp4",
+   "expected": ".gif"
+  },
+  {
+   "op": "output_extension",
+   "settings": {
+    "audio_mode": "audio_aac"
+   },
+   "source_extension": ".mov",
+   "expected": ".m4a"
+  },
+  {
+   "op": "output_extension",
+   "settings": {
+    "audio_mode": "audio_wav",
+    "video_preset": "gif"
+   },
+   "source_extension": ".mp4",
+   "expected": ".wav"
+  }
+ ]
+}

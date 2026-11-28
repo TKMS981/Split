@@ -1,0 +1,679 @@
+{
+ "schema": 1,
+ "title": "ファイル名テンプレート",
+ "spec": "spec/SPEC-CORE.md §4",
+ "generated_by": "spec/tools/gen_vectors.py",
+ "units": "時刻はすべて flicks（1 秒 = 705600000）の整数",
+ "cases": [
+  {
+   "op": "expand",
+   "template": "{index:03d}",
+   "context": {
+    "index": 7,
+    "stem": "ab",
+    "name": "",
+    "neg": -3
+   },
+   "expected": {
+    "ok": "007"
+   }
+  },
+  {
+   "op": "expand",
+   "template": "{index:3}",
+   "context": {
+    "index": 7,
+    "stem": "ab",
+    "name": "",
+    "neg": -3
+   },
+   "expected": {
+    "ok": "  7"
+   }
+  },
+  {
+   "op": "expand",
+   "template": "{index:<3}|",
+   "context": {
+    "index": 7,
+    "stem": "ab",
+    "name": "",
+    "neg": -3
+   },
+   "expected": {
+    "ok": "7  |"
+   }
+  },
+  {
+   "op": "expand",
+   "template": "{stem:>4}",
+   "context": {
+    "index": 7,
+    "stem": "ab",
+    "name": "",
+    "neg": -3
+   },
+   "expected": {
+    "ok": "  ab"
+   }
+  },
+  {
+   "op": "expand",
+   "template": "{stem:_^6}",
+   "context": {
+    "index": 7,
+    "stem": "ab",
+    "name": "",
+    "neg": -3
+   },
+   "expected": {
+    "ok": "__ab__"
+   }
+  },
+  {
+   "op": "expand",
+   "template": "{{{index}}}",
+   "context": {
+    "index": 7,
+    "stem": "ab",
+    "name": "",
+    "neg": -3
+   },
+   "expected": {
+    "ok": "{7}"
+   }
+  },
+  {
+   "op": "expand",
+   "template": "{stem:d}",
+   "context": {
+    "index": 7,
+    "stem": "ab",
+    "name": "",
+    "neg": -3
+   },
+   "expected": {
+    "error": "invalid_format"
+   }
+  },
+  {
+   "op": "expand",
+   "template": "{foo}",
+   "context": {
+    "index": 7,
+    "stem": "ab",
+    "name": "",
+    "neg": -3
+   },
+   "expected": {
+    "error": "unknown_variable",
+    "name": "foo"
+   }
+  },
+  {
+   "op": "expand",
+   "template": "{index",
+   "context": {
+    "index": 7,
+    "stem": "ab",
+    "name": "",
+    "neg": -3
+   },
+   "expected": {
+    "error": "invalid_format"
+   }
+  },
+  {
+   "op": "expand",
+   "template": "}",
+   "context": {
+    "index": 7,
+    "stem": "ab",
+    "name": "",
+    "neg": -3
+   },
+   "expected": {
+    "error": "invalid_format"
+   }
+  },
+  {
+   "op": "expand",
+   "template": "{}",
+   "context": {
+    "index": 7,
+    "stem": "ab",
+    "name": "",
+    "neg": -3
+   },
+   "expected": {
+    "error": "invalid_format"
+   }
+  },
+  {
+   "op": "expand",
+   "template": "{0}",
+   "context": {
+    "index": 7,
+    "stem": "ab",
+    "name": "",
+    "neg": -3
+   },
+   "expected": {
+    "error": "invalid_format"
+   }
+  },
+  {
+   "op": "expand",
+   "template": "{a.b}",
+   "context": {
+    "index": 7,
+    "stem": "ab",
+    "name": "",
+    "neg": -3
+   },
+   "expected": {
+    "error": "unknown_variable",
+    "name": "a.b"
+   }
+  },
+  {
+   "op": "expand",
+   "template": "{index:,d}",
+   "context": {
+    "index": 7,
+    "stem": "ab",
+    "name": "",
+    "neg": -3
+   },
+   "expected": {
+    "error": "invalid_format"
+   }
+  },
+  {
+   "op": "expand",
+   "template": "{stem:.}",
+   "context": {
+    "index": 7,
+    "stem": "ab",
+    "name": "",
+    "neg": -3
+   },
+   "expected": {
+    "error": "invalid_format"
+   }
+  },
+  {
+   "op": "expand",
+   "template": "{stem:.1}",
+   "context": {
+    "index": 7,
+    "stem": "ab",
+    "name": "",
+    "neg": -3
+   },
+   "expected": {
+    "ok": "a"
+   }
+  },
+  {
+   "op": "expand",
+   "template": "{index:+d}",
+   "context": {
+    "index": 7,
+    "stem": "ab",
+    "name": "",
+    "neg": -3
+   },
+   "expected": {
+    "ok": "+7"
+   }
+  },
+  {
+   "op": "expand",
+   "template": "{neg:05d}",
+   "context": {
+    "index": 7,
+    "stem": "ab",
+    "name": "",
+    "neg": -3
+   },
+   "expected": {
+    "ok": "-0003"
+   }
+  },
+  {
+   "op": "expand",
+   "template": "{neg:>5}",
+   "context": {
+    "index": 7,
+    "stem": "ab",
+    "name": "",
+    "neg": -3
+   },
+   "expected": {
+    "ok": "   -3"
+   }
+  },
+  {
+   "op": "expand",
+   "template": "{index:=5}",
+   "context": {
+    "index": 7,
+    "stem": "ab",
+    "name": "",
+    "neg": -3
+   },
+   "expected": {
+    "ok": "    7"
+   }
+  },
+  {
+   "op": "expand",
+   "template": "{stem:=5}",
+   "context": {
+    "index": 7,
+    "stem": "ab",
+    "name": "",
+    "neg": -3
+   },
+   "expected": {
+    "error": "invalid_format"
+   }
+  },
+  {
+   "op": "expand",
+   "template": "{index:x}",
+   "context": {
+    "index": 7,
+    "stem": "ab",
+    "name": "",
+    "neg": -3
+   },
+   "expected": {
+    "error": "invalid_format"
+   }
+  },
+  {
+   "op": "expand",
+   "template": "{index:.2}",
+   "context": {
+    "index": 7,
+    "stem": "ab",
+    "name": "",
+    "neg": -3
+   },
+   "expected": {
+    "error": "invalid_format"
+   }
+  },
+  {
+   "op": "expand",
+   "template": "{index:0256d}",
+   "context": {
+    "index": 7,
+    "stem": "ab",
+    "name": "",
+    "neg": -3
+   },
+   "expected": {
+    "error": "invalid_format"
+   }
+  },
+  {
+   "op": "expand",
+   "template": "{index:0255d}",
+   "context": {
+    "index": 7,
+    "stem": "ab",
+    "name": "",
+    "neg": -3
+   },
+   "expected": {
+    "ok": "000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000007"
+   }
+  },
+  {
+   "op": "expand",
+   "template": "{stem:1000}",
+   "context": {
+    "index": 7,
+    "stem": "ab",
+    "name": "",
+    "neg": -3
+   },
+   "expected": {
+    "error": "invalid_format"
+   }
+  },
+  {
+   "op": "expand",
+   "template": "{名前}",
+   "context": {
+    "index": 7,
+    "stem": "ab",
+    "name": "",
+    "neg": -3
+   },
+   "expected": {
+    "error": "unknown_variable",
+    "name": "名前"
+   }
+  },
+  {
+   "op": "expand",
+   "template": "{index}}}",
+   "context": {
+    "index": 7,
+    "stem": "ab",
+    "name": "",
+    "neg": -3
+   },
+   "expected": {
+    "ok": "7}"
+   }
+  },
+  {
+   "op": "expand",
+   "template": "plain",
+   "context": {
+    "index": 7,
+    "stem": "ab",
+    "name": "",
+    "neg": -3
+   },
+   "expected": {
+    "ok": "plain"
+   }
+  },
+  {
+   "op": "expand",
+   "template": "{{}}",
+   "context": {
+    "index": 7,
+    "stem": "ab",
+    "name": "",
+    "neg": -3
+   },
+   "expected": {
+    "ok": "{}"
+   }
+  },
+  {
+   "op": "expand",
+   "template": "{stem:s}",
+   "context": {
+    "index": 7,
+    "stem": "ab",
+    "name": "",
+    "neg": -3
+   },
+   "expected": {
+    "ok": "ab"
+   }
+  },
+  {
+   "op": "expand",
+   "template": "{index:n}",
+   "context": {
+    "index": 7,
+    "stem": "ab",
+    "name": "",
+    "neg": -3
+   },
+   "expected": {
+    "ok": "7"
+   }
+  },
+  {
+   "op": "expand",
+   "template": "{index: d}",
+   "context": {
+    "index": 7,
+    "stem": "ab",
+    "name": "",
+    "neg": -3
+   },
+   "expected": {
+    "ok": " 7"
+   }
+  },
+  {
+   "op": "expand",
+   "template": "{stem:+}",
+   "context": {
+    "index": 7,
+    "stem": "ab",
+    "name": "",
+    "neg": -3
+   },
+   "expected": {
+    "error": "invalid_format"
+   }
+  },
+  {
+   "op": "render",
+   "template": "{stem}_{index:02d}",
+   "stem": "holiday",
+   "index": 3,
+   "start": 0,
+   "end": 705600000,
+   "name": "",
+   "note": "",
+   "expected": "holiday_03"
+  },
+  {
+   "op": "render",
+   "template": "{stem}-{index}-{start_tc}-{end_tc}-{duration}-{name}-{note}",
+   "stem": "holiday",
+   "index": 3,
+   "start": 8820000000,
+   "end": 12877200000,
+   "name": "opening",
+   "note": "景色良い",
+   "expected": "holiday-3-000012_500-000018_250-000005_750-opening-景色良い"
+  },
+  {
+   "op": "render",
+   "template": "{oops}",
+   "stem": "v",
+   "index": 2,
+   "start": 0,
+   "end": 705600000,
+   "name": "",
+   "note": "",
+   "expected": "v_02"
+  },
+  {
+   "op": "render",
+   "template": "{name}",
+   "stem": "v",
+   "index": 2,
+   "start": 0,
+   "end": 705600000,
+   "name": "",
+   "note": "",
+   "expected": "v_02"
+  },
+  {
+   "op": "render",
+   "template": "",
+   "stem": "v",
+   "index": 2,
+   "start": 0,
+   "end": 705600000,
+   "name": "",
+   "note": "",
+   "expected": "v_02"
+  },
+  {
+   "op": "render",
+   "template": "{stem}",
+   "stem": "a/b",
+   "index": 1,
+   "start": 0,
+   "end": 705600000,
+   "name": "",
+   "note": "",
+   "expected": "a_b"
+  },
+  {
+   "op": "render",
+   "template": "{stem}",
+   "stem": "",
+   "index": 1,
+   "start": 0,
+   "end": 705600000,
+   "name": "",
+   "note": "",
+   "expected": "clip"
+  },
+  {
+   "op": "render",
+   "template": "{note}",
+   "stem": "v",
+   "index": 9,
+   "start": 0,
+   "end": 705600000,
+   "name": "",
+   "note": " ",
+   "expected": "v_09"
+  },
+  {
+   "op": "render",
+   "template": "{index:0255d}{stem:>255}",
+   "stem": "v",
+   "index": 1,
+   "start": 0,
+   "end": 705600000,
+   "name": "",
+   "note": "",
+   "expected": "000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000"
+  },
+  {
+   "op": "render",
+   "template": "{start_tc}",
+   "stem": "v",
+   "index": 1,
+   "start": 2627270553600,
+   "end": 2627654400000,
+   "name": "",
+   "note": "",
+   "expected": "010203_456"
+  },
+  {
+   "op": "validation_error",
+   "template": "{stem}_{index:02d}",
+   "expected": "none"
+  },
+  {
+   "op": "validation_error",
+   "template": "",
+   "expected": "none"
+  },
+  {
+   "op": "validation_error",
+   "template": "   ",
+   "expected": "none"
+  },
+  {
+   "op": "validation_error",
+   "template": "{oops}",
+   "expected": "unknown_variable:oops"
+  },
+  {
+   "op": "validation_error",
+   "template": "{index:zz}",
+   "expected": "invalid_format"
+  },
+  {
+   "op": "validation_error",
+   "template": "{name}",
+   "expected": "empty_name"
+  },
+  {
+   "op": "validation_error",
+   "template": "{stem:99999999}",
+   "expected": "invalid_format"
+  },
+  {
+   "op": "validation_error",
+   "template": "{stem:.99999999}",
+   "expected": "invalid_format"
+  },
+  {
+   "op": "validation_error",
+   "template": "{index:0255d}",
+   "expected": "none"
+  },
+  {
+   "op": "validation_error",
+   "template": "{index:0256d}",
+   "expected": "invalid_format"
+  },
+  {
+   "op": "validation_error",
+   "template": "{stem",
+   "expected": "invalid_format"
+  },
+  {
+   "op": "validation_error",
+   "template": "{date}-{time}",
+   "expected": "none"
+  },
+  {
+   "op": "output_filename",
+   "clip_name": "my/clip",
+   "stem": "v",
+   "index": 1,
+   "ext": "mp4",
+   "template": "{stem}",
+   "start": 0,
+   "end": 705600000,
+   "expected": "my_clip.mp4"
+  },
+  {
+   "op": "output_filename",
+   "clip_name": "",
+   "stem": "v",
+   "index": 1,
+   "ext": "mp4",
+   "template": "{stem}",
+   "start": 0,
+   "end": 705600000,
+   "expected": "v.mp4"
+  },
+  {
+   "op": "output_filename",
+   "clip_name": "",
+   "stem": "v",
+   "index": 1,
+   "ext": ".mov",
+   "template": "",
+   "start": 0,
+   "end": 705600000,
+   "expected": "v_01.mov"
+  },
+  {
+   "op": "output_filename",
+   "clip_name": "名名名名名名名名名名名名名名名名名名名名名名名名名名名名名名名名名名名名名名名名名名名名名名名名名名名名名名名名名名名名名名名名名名名名名名名名名名名名名名名名名名名名名名名名名名名名名名名名名名名名名名名名名名名名名名名名名名名名名名名名名名名名名名名名名名名名名名名名名名名名名名名名名名名名名名名名名名名名名名名名名名名名名名名名名名名名名名名名名名名名名名名名名名名名名名名名名名名名名名名名名名名名名名名名名名名名名名名名名名名名名名名名名名名名名名名名名名名名名名名名名名名名名名名名名名名名名名名名名名名名名名名名名名名名名名名名名名名名名名名名名名名名名名名名名名名名名名名名名名名名",
+   "stem": "v",
+   "index": 1,
+   "ext": ".mp4",
+   "template": "",
+   "start": 0,
+   "end": 705600000,
+   "expected": "名名名名名名名名名名名名名名名名名名名名名名名名名名名名名名名名名名名名名名名名名名名名名名名名名名名名名名名名名名名名名名名名名名.mp4"
+  },
+  {
+   "op": "output_filename",
+   "clip_name": "  ",
+   "stem": "src",
+   "index": 4,
+   "ext": "webm",
+   "template": "{stem}_{index:02d}",
+   "start": 0,
+   "end": 705600000,
+   "expected": "src_04.webm"
+  }
+ ]
+}

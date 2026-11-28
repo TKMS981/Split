@@ -1,0 +1,305 @@
+{
+ "schema": 1,
+ "title": "出力ファイル名の整形・衝突の判定・連番",
+ "spec": "spec/SPEC-CORE.md §3",
+ "generated_by": "spec/tools/gen_vectors.py",
+ "units": "時刻はすべて flicks（1 秒 = 705600000）の整数",
+ "cases": [
+  {
+   "op": "sanitize",
+   "name": "a/b:c*?",
+   "fallback": "clip",
+   "expected": "a_b_c__"
+  },
+  {
+   "op": "sanitize",
+   "name": "  ..  ",
+   "fallback": "clip",
+   "expected": "clip"
+  },
+  {
+   "op": "sanitize",
+   "name": "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx",
+   "fallback": "clip",
+   "expected": "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx"
+  },
+  {
+   "op": "sanitize",
+   "name": "",
+   "fallback": "",
+   "expected": ""
+  },
+  {
+   "op": "sanitize",
+   "name": "",
+   "fallback": "clip",
+   "expected": "clip"
+  },
+  {
+   "op": "sanitize",
+   "name": "景景景景景景景景景景景景景景景景景景景景景景景景景景景景景景景景景景景景景景景景景景景景景景景景景景景景景景景景景景景景景景景景景景景景景景景景景景景景景景景景景景景景景景景景景景景景景景景景景景景景景景景景景景景景景景景景景景景景景景景景景景景景景景景景景景景景景景景景景景景景景景景景景景景景景景景景景景景景景景景景景景景景景景景景景景景景景景景景景景景景景景景景景景景景景景景景景景景景景景景景",
+   "fallback": "clip",
+   "expected": "景景景景景景景景景景景景景景景景景景景景景景景景景景景景景景景景景景景景景景景景景景景景景景景景景景景景景景景景景景景景景景景景景景"
+  },
+  {
+   "op": "sanitize",
+   "name": "👨‍👩‍👧👨‍👩‍👧👨‍👩‍👧👨‍👩‍👧👨‍👩‍👧👨‍👩‍👧👨‍👩‍👧👨‍👩‍👧👨‍👩‍👧👨‍👩‍👧👨‍👩‍👧👨‍👩‍👧👨‍👩‍👧👨‍👩‍👧👨‍👩‍👧👨‍👩‍👧👨‍👩‍👧👨‍👩‍👧👨‍👩‍👧👨‍👩‍👧👨‍👩‍👧👨‍👩‍👧👨‍👩‍👧👨‍👩‍👧👨‍👩‍👧👨‍👩‍👧👨‍👩‍👧👨‍👩‍👧👨‍👩‍👧👨‍👩‍👧👨‍👩‍👧👨‍👩‍👧👨‍👩‍👧👨‍👩‍👧👨‍👩‍👧👨‍👩‍👧👨‍👩‍👧👨‍👩‍👧👨‍👩‍👧👨‍👩‍👧",
+   "fallback": "clip",
+   "expected": "👨‍👩‍👧👨‍👩‍👧👨‍👩‍👧👨‍👩‍👧👨‍👩‍👧👨‍👩‍👧👨‍👩‍👧👨‍👩‍👧👨‍👩‍👧👨‍👩‍👧👨‍👩‍👧"
+  },
+  {
+   "op": "sanitize",
+   "name": "clip‮4pm.exe",
+   "fallback": "clip",
+   "expected": "clip4pm.exe"
+  },
+  {
+   "op": "sanitize",
+   "name": "a​b﻿c⁦d",
+   "fallback": "clip",
+   "expected": "abcd"
+  },
+  {
+   "op": "sanitize",
+   "name": "abc\tz",
+   "fallback": "clip",
+   "expected": "a_b_c_z"
+  },
+  {
+   "op": "sanitize",
+   "name": "\n\n",
+   "fallback": "clip",
+   "expected": "clip"
+  },
+  {
+   "op": "sanitize",
+   "name": "\nname\r\n",
+   "fallback": "clip",
+   "expected": "name"
+  },
+  {
+   "op": "sanitize",
+   "name": "CON",
+   "fallback": "clip",
+   "expected": "CON_"
+  },
+  {
+   "op": "sanitize",
+   "name": "nul",
+   "fallback": "clip",
+   "expected": "nul_"
+  },
+  {
+   "op": "sanitize",
+   "name": "com1.backup",
+   "fallback": "clip",
+   "expected": "com1_.backup"
+  },
+  {
+   "op": "sanitize",
+   "name": "LPT9",
+   "fallback": "clip",
+   "expected": "LPT9_"
+  },
+  {
+   "op": "sanitize",
+   "name": "CONSOLE",
+   "fallback": "clip",
+   "expected": "CONSOLE"
+  },
+  {
+   "op": "sanitize",
+   "name": "com10",
+   "fallback": "clip",
+   "expected": "com10"
+  },
+  {
+   "op": "sanitize",
+   "name": "aux_clip",
+   "fallback": "clip",
+   "expected": "aux_clip"
+  },
+  {
+   "op": "sanitize",
+   "name": "が",
+   "fallback": "clip",
+   "expected": "が"
+  },
+  {
+   "op": "sanitize",
+   "name": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa.b",
+   "fallback": "clip",
+   "expected": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+  },
+  {
+   "op": "sanitize",
+   "name": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa b",
+   "fallback": "clip",
+   "expected": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+  },
+  {
+   "op": "sanitize",
+   "name": "..foo..",
+   "fallback": "clip",
+   "expected": "foo"
+  },
+  {
+   "op": "sanitize",
+   "name": ".hidden",
+   "fallback": "clip",
+   "expected": "hidden"
+  },
+  {
+   "op": "sanitize",
+   "name": "-rf",
+   "fallback": "clip",
+   "expected": "-rf"
+  },
+  {
+   "op": "sanitize",
+   "name": "ペルシア語‌の区切り",
+   "fallback": "clip",
+   "expected": "ペルシア語‌の区切り"
+  },
+  {
+   "op": "sanitize",
+   "name": "名前 ",
+   "fallback": "clip",
+   "expected": "名前"
+  },
+  {
+   "op": "sanitize",
+   "name": "　全角空白　",
+   "fallback": "clip",
+   "expected": "全角空白"
+  },
+  {
+   "op": "sanitize",
+   "name": "é",
+   "fallback": "clip",
+   "expected": "é"
+  },
+  {
+   "op": "sanitize",
+   "name": "<>",
+   "fallback": "x",
+   "expected": "__"
+  },
+  {
+   "op": "sanitize",
+   "name": "...",
+   "fallback": "",
+   "expected": ""
+  },
+  {
+   "op": "collision_equal",
+   "a": "/A/Opening.MP4",
+   "b": "/a/opening.mp4",
+   "expected": true
+  },
+  {
+   "op": "collision_equal",
+   "a": "/a/が.mp4",
+   "b": "/a/が.mp4",
+   "expected": true
+  },
+  {
+   "op": "collision_equal",
+   "a": "/a/b.mp4",
+   "b": "/a/c.mp4",
+   "expected": false
+  },
+  {
+   "op": "collision_equal",
+   "a": "/a/Ab_1.mov",
+   "b": "/a/aB_1.MOV",
+   "expected": true
+  },
+  {
+   "op": "collision_equal",
+   "a": "/a/b.mp4",
+   "b": "/a/b.mp4 ",
+   "expected": false
+  },
+  {
+   "op": "unique",
+   "directory": "/out",
+   "filename": "v.mp4",
+   "taken": [],
+   "existing": [],
+   "expected": "/out/v.mp4"
+  },
+  {
+   "op": "unique",
+   "directory": "/out",
+   "filename": "v.mp4",
+   "taken": [],
+   "existing": [
+    "/out/v.mp4"
+   ],
+   "expected": "/out/v_1.mp4"
+  },
+  {
+   "op": "unique",
+   "directory": "/out",
+   "filename": "v.mp4",
+   "taken": [],
+   "existing": [
+    "/out/v.mp4",
+    "/out/v_1.mp4"
+   ],
+   "expected": "/out/v_2.mp4"
+  },
+  {
+   "op": "unique",
+   "directory": "/out",
+   "filename": "opening.mp4",
+   "taken": [
+    "/out/Opening.mp4"
+   ],
+   "existing": [],
+   "expected": "/out/opening_1.mp4"
+  },
+  {
+   "op": "unique",
+   "directory": "/out",
+   "filename": "が.mp4",
+   "taken": [
+    "/out/が.mp4"
+   ],
+   "existing": [],
+   "expected": "/out/が_1.mp4"
+  },
+  {
+   "op": "unique",
+   "directory": "/out",
+   "filename": "src_01.mp4",
+   "taken": [],
+   "existing": [
+    "/out/src_01.mp4",
+    "/out/src_01_1.mp4"
+   ],
+   "expected": "/out/src_01_2.mp4"
+  },
+  {
+   "op": "unique",
+   "directory": "/out",
+   "filename": "noext",
+   "taken": [],
+   "existing": [
+    "/out/noext"
+   ],
+   "expected": "/out/noext_1"
+  },
+  {
+   "op": "unique",
+   "directory": "/out",
+   "filename": "a.b.c",
+   "taken": [
+    "/out/a.b.c"
+   ],
+   "existing": [],
+   "expected": "/out/a.b_1.c"
+  }
+ ]
+}
