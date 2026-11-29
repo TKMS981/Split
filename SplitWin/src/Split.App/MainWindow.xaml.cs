@@ -1,6 +1,9 @@
 using Microsoft.UI.Windowing;
 using Microsoft.UI.Xaml;
 using Microsoft.UI.Xaml.Media;
+using Microsoft.Windows.ApplicationModel.Resources;
+using Split.Media.FFmpeg;
+using Windows.ApplicationModel.DataTransfer;
 
 namespace Split.App;
 
@@ -27,6 +30,32 @@ public sealed partial class MainWindow : Window
         }
 
         RootGrid.Loaded += OnRootLoaded;
+        ShowFFmpegGuidanceIfMissing();
+    }
+
+    /// <summary>ffmpeg / ffprobe が無ければ、入れ方（winget のコマンド）を案内する。</summary>
+    private void ShowFFmpegGuidanceIfMissing()
+    {
+        if (FFmpegLocator.Locate() is not null)
+        {
+            return;
+        }
+
+        string message = new ResourceLoader().GetString("FFmpegMissingMessage");
+        FFmpegMissingBar.Message = message.Replace("{0}", FFmpegLocator.WingetCommand, StringComparison.Ordinal);
+        FFmpegMissingBar.Visibility = Visibility.Visible;
+        FFmpegMissingBar.IsOpen = true;
+    }
+
+    /// <summary>閉じた案内は場所（余白）も取らない。</summary>
+    private void OnFFmpegBarClosed(Microsoft.UI.Xaml.Controls.InfoBar sender, Microsoft.UI.Xaml.Controls.InfoBarClosedEventArgs args) =>
+        FFmpegMissingBar.Visibility = Visibility.Collapsed;
+
+    private void OnCopyWingetCommand(object sender, RoutedEventArgs e)
+    {
+        var package = new DataPackage();
+        package.SetText(FFmpegLocator.WingetCommand);
+        Clipboard.SetContent(package);
     }
 
     /// <summary>最初のフレームを描いた後に 1 回だけ。値は、画面の文字列が翻訳表から引けたか。</summary>

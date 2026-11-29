@@ -11,6 +11,7 @@
   <Grid x:Name="RootGrid" Background="Transparent">
     <Grid.RowDefinitions>
       <RowDefinition Height="Auto" />
+      <RowDefinition Height="Auto" />
       <RowDefinition Height="*" />
       <RowDefinition Height="Auto" />
       <RowDefinition Height="Auto" />
@@ -27,7 +28,16 @@
                  AutomationProperties.AutomationId="AppTitleText" />
     </Grid>
 
-    <Grid Grid.Row="1">
+    <!-- ffmpeg が無いときの案内（同梱しないので、winget で入れてもらう）。閉じられる -->
+    <InfoBar x:Name="FFmpegMissingBar" x:Uid="FFmpegMissingBar" Grid.Row="1" Severity="Warning" IsOpen="False" IsClosable="True" Visibility="Collapsed"
+             Closed="OnFFmpegBarClosed"
+             Margin="16,0,16,8" AutomationProperties.AutomationId="FFmpegMissingBar">
+      <InfoBar.ActionButton>
+        <Button x:Uid="FFmpegCopyCommandButton" Click="OnCopyWingetCommand" />
+      </InfoBar.ActionButton>
+    </InfoBar>
+
+    <Grid Grid.Row="2">
       <Grid.ColumnDefinitions>
         <ColumnDefinition Width="*" MinWidth="420" />
         <ColumnDefinition Width="Auto" />
@@ -66,10 +76,10 @@
     </Grid>
 
     <!-- 再生コントロールとタイムライン（後の手順で作る）。上に区切りの線 -->
-    <Border Grid.Row="2" Height="{StaticResource SplitTimelineHeight}" BorderBrush="{ThemeResource DividerStrokeColorDefaultBrush}" BorderThickness="0,1,0,0" />
+    <Border Grid.Row="3" Height="{StaticResource SplitTimelineHeight}" BorderBrush="{ThemeResource DividerStrokeColorDefaultBrush}" BorderThickness="0,1,0,0" />
 
     <!-- ステータス -->
-    <Border Grid.Row="3" Height="{StaticResource SplitStatusBarHeight}" BorderBrush="{ThemeResource DividerStrokeColorDefaultBrush}" BorderThickness="0,1,0,0" Padding="16,0">
+    <Border Grid.Row="4" Height="{StaticResource SplitStatusBarHeight}" BorderBrush="{ThemeResource DividerStrokeColorDefaultBrush}" BorderThickness="0,1,0,0" Padding="16,0">
       <TextBlock x:Name="StatusText" Style="{StaticResource CaptionTextBlockStyle}" VerticalAlignment="Center"
                  Foreground="{ThemeResource TextFillColorSecondaryBrush}" />
     </Border>

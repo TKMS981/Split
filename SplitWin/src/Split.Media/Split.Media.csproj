@@ -1,0 +1,15 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <!-- メディアの基盤: ffmpeg / ffprobe の安全な起動・素材の情報・キーフレームの索引。UI を知らない -->
+  <PropertyGroup>
+    <TargetFramework>net10.0-windows</TargetFramework>
+    <RootNamespace>Split.Media</RootNamespace>
+    <!-- Job Object の LibraryImport -->
+    <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
+  </PropertyGroup>
+  <ItemGroup>
+    <ProjectReference Include="..\Split.Core\Split.Core.csproj" />
+  </ItemGroup>
+  <ItemGroup>
+    <InternalsVisibleTo Include="Split.Media.Tests" />
+  </ItemGroup>
+</Project>

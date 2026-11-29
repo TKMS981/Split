@@ -41,4 +41,7 @@
   <data name="InspectorProjectTab.Text" xml:space="preserve"><value>Project</value></data>
   <data name="InspectorEmptyTitle.Text" xml:space="preserve"><value>No Video Open</value></data>
   <data name="InspectorEmptyMessage.Text" xml:space="preserve"><value>Open a video, and the clips you cut appear here.</value></data>
+  <data name="FFmpegMissingBar.Title" xml:space="preserve"><value>ffmpeg Not Found</value></data>
+  <data name="FFmpegMissingMessage" xml:space="preserve"><value>It's needed to open formats like MKV and WebM and to export. Run {0} in a terminal, then reopen Split.</value></data>
+  <data name="FFmpegCopyCommandButton.Content" xml:space="preserve"><value>Copy Command</value></data>
 </root>

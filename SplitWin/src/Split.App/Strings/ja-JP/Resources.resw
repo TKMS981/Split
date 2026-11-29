@@ -41,4 +41,7 @@
   <data name="InspectorProjectTab.Text" xml:space="preserve"><value>プロジェクト</value></data>
   <data name="InspectorEmptyTitle.Text" xml:space="preserve"><value>動画が開かれていません</value></data>
   <data name="InspectorEmptyMessage.Text" xml:space="preserve"><value>動画を開くと、切り出したクリップがここに並びます。</value></data>
+  <data name="FFmpegMissingBar.Title" xml:space="preserve"><value>ffmpeg が見つかりません</value></data>
+  <data name="FFmpegMissingMessage" xml:space="preserve"><value>MKV / WebM などの読み込みと書き出しに必要です。ターミナルで {0} を実行してから、Split を開き直してください。</value></data>
+  <data name="FFmpegCopyCommandButton.Content" xml:space="preserve"><value>コマンドをコピー</value></data>
 </root>
