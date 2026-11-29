@@ -1,0 +1,9 @@
+<Solution>
+  <Folder Name="/src/">
+    <Project Path="src/Split.App/Split.App.csproj" />
+    <Project Path="src/Split.Core/Split.Core.csproj" />
+  </Folder>
+  <Folder Name="/tests/">
+    <Project Path="tests/Split.Core.Tests/Split.Core.Tests.csproj" />
+  </Folder>
+</Solution>

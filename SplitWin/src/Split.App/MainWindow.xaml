@@ -1,0 +1,77 @@
+<Window
+    x:Class="Split.App.MainWindow"
+    xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+    xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml">
+  <Window.SystemBackdrop>
+    <MicaBackdrop />
+  </Window.SystemBackdrop>
+
+  <!-- Mac 版と同じ配置: 上段に「プレビュー（主役）| 右のインスペクタ」、その下にウィンドウ幅いっぱいの再生コントロールと
+       タイムライン、最下段にステータス。Mica は枠（タイトル帯・インスペクタ・下の帯）だけに見せ、プレビューは不透明の黒。 -->
+  <Grid x:Name="RootGrid" Background="Transparent">
+    <Grid.RowDefinitions>
+      <RowDefinition Height="Auto" />
+      <RowDefinition Height="*" />
+      <RowDefinition Height="Auto" />
+      <RowDefinition Height="Auto" />
+    </Grid.RowDefinitions>
+
+    <!-- タイトル帯: Windows のタイトルバーと（後で足す）コマンドバーを 1 本の 48px の帯にする。右端の列はキャプションボタンの分 -->
+    <Grid x:Name="TitleBand" Height="{StaticResource SplitTitleBarHeight}" Background="Transparent">
+      <Grid.ColumnDefinitions>
+        <ColumnDefinition Width="*" />
+        <ColumnDefinition x:Name="CaptionColumn" Width="0" />
+      </Grid.ColumnDefinitions>
+      <TextBlock x:Name="AppTitleText" x:Uid="AppTitleText" Style="{StaticResource CaptionTextBlockStyle}"
+                 Margin="16,0,8,0" VerticalAlignment="Center" TextTrimming="CharacterEllipsis"
+                 AutomationProperties.AutomationId="AppTitleText" />
+    </Grid>
+
+    <Grid Grid.Row="1">
+      <Grid.ColumnDefinitions>
+        <ColumnDefinition Width="*" MinWidth="420" />
+        <ColumnDefinition Width="Auto" />
+      </Grid.ColumnDefinitions>
+
+      <!-- プレビュー（舞台）。動画が無いあいだは空の状態を出す -->
+      <Border x:Name="Stage" Background="{ThemeResource SplitStageBrush}">
+        <StackPanel x:Name="EmptyState" MaxWidth="{StaticResource SplitEmptyStateMaxWidth}" Padding="{StaticResource SplitEmptyStatePadding}"
+                    Spacing="{StaticResource SplitSpace3}" HorizontalAlignment="Center" VerticalAlignment="Center">
+          <TextBlock x:Name="EmptyStateTitle" x:Uid="EmptyStateTitle" Style="{StaticResource SubtitleTextBlockStyle}"
+                     Foreground="{ThemeResource SplitStageTextBrush}" TextAlignment="Center" TextWrapping="Wrap"
+                     AutomationProperties.AutomationId="EmptyStateTitle" />
+          <TextBlock x:Uid="EmptyStateMessage" Style="{StaticResource BodyTextBlockStyle}"
+                     Foreground="{ThemeResource SplitStageSecondaryTextBrush}" TextAlignment="Center" TextWrapping="Wrap" />
+        </StackPanel>
+      </Border>
+
+      <!-- インスペクタ（右）: タブはクリップ・書き出し・クロップ・プロジェクト -->
+      <Grid Grid.Column="1" Width="{StaticResource SplitInspectorWidth}" Padding="{StaticResource SplitPanelPadding}" RowSpacing="{StaticResource SplitSpace3}">
+        <Grid.RowDefinitions>
+          <RowDefinition Height="Auto" />
+          <RowDefinition Height="*" />
+        </Grid.RowDefinitions>
+        <SelectorBar x:Name="InspectorTabs" x:Uid="InspectorTabs">
+          <SelectorBarItem x:Uid="InspectorClipsTab" IsSelected="True" />
+          <SelectorBarItem x:Uid="InspectorExportTab" />
+          <SelectorBarItem x:Uid="InspectorCropTab" />
+          <SelectorBarItem x:Uid="InspectorProjectTab" />
+        </SelectorBar>
+        <StackPanel Grid.Row="1" Spacing="{StaticResource SplitSpace2}" VerticalAlignment="Center">
+          <TextBlock x:Uid="InspectorEmptyTitle" Style="{StaticResource BodyStrongTextBlockStyle}" TextAlignment="Center" TextWrapping="Wrap" />
+          <TextBlock x:Uid="InspectorEmptyMessage" Style="{StaticResource CaptionTextBlockStyle}" TextAlignment="Center" TextWrapping="Wrap"
+                     Foreground="{ThemeResource TextFillColorSecondaryBrush}" />
+        </StackPanel>
+      </Grid>
+    </Grid>
+
+    <!-- 再生コントロールとタイムライン（後の手順で作る）。上に区切りの線 -->
+    <Border Grid.Row="2" Height="{StaticResource SplitTimelineHeight}" BorderBrush="{ThemeResource DividerStrokeColorDefaultBrush}" BorderThickness="0,1,0,0" />
+
+    <!-- ステータス -->
+    <Border Grid.Row="3" Height="{StaticResource SplitStatusBarHeight}" BorderBrush="{ThemeResource DividerStrokeColorDefaultBrush}" BorderThickness="0,1,0,0" Padding="16,0">
+      <TextBlock x:Name="StatusText" Style="{StaticResource CaptionTextBlockStyle}" VerticalAlignment="Center"
+                 Foreground="{ThemeResource TextFillColorSecondaryBrush}" />
+    </Border>
+  </Grid>
+</Window>

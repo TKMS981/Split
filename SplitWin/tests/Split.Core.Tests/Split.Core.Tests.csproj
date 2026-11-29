@@ -1,0 +1,13 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <TargetFramework>net10.0</TargetFramework>
+    <RootNamespace>Split.Core.Tests</RootNamespace>
+  </PropertyGroup>
+  <ItemGroup>
+    <ProjectReference Include="..\..\src\Split.Core\Split.Core.csproj" />
+  </ItemGroup>
+  <ItemGroup>
+    <!-- 共通仕様のベクタ（リポジトリの spec/vectors）。Mac 版のテストと同じファイルを読む -->
+    <None Include="..\..\..\spec\vectors\*.json" Link="vectors\%(Filename)%(Extension)" CopyToOutputDirectory="PreserveNewest" />
+  </ItemGroup>
+</Project>

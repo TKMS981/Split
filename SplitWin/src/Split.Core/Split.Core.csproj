@@ -1,0 +1,7 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <!-- 編集モデル（spec/SPEC-CORE.md）。BCL だけに依存し、Windows の API を使わない -->
+  <PropertyGroup>
+    <TargetFramework>net10.0</TargetFramework>
+    <RootNamespace>Split.Core</RootNamespace>
+  </PropertyGroup>
+</Project>
