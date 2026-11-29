@@ -18,9 +18,11 @@ Scripts/test.sh             # 全テスト（既存 163 件 + 追加分）
 ```
 
 - [ ] `swift build` が警告の増加なく通る
+- [ ] `SpecVectorTests` が通る。合わない件があれば、出力の `ファイル名#番号` を `spec/vectors` で見て、Swift と `spec/tools/reference.py` のどちらが `spec/SPEC-CORE.md` に合っているかを確かめる（参照実装の誤りならベクタを作り直す）
 - [ ] `Scripts/test.sh` がすべて通る。追加したテストは次の 3 つ
   - `Tests/SplitCoreTests/EdgeCaseTests.swift`（7 スイート: 時間の計算・タイムコード・ファイル名・出力ファイル名の衝突・編集状態とカット・プロジェクトファイル）
   - `Tests/SplitAppTests/ProjectSafetyTests.swift`（受け取ったプロジェクト）
+  - `Tests/SplitCoreTests/SpecVectorTests.swift`（共通仕様のベクタ `spec/vectors/*.json` 384 件。Windows 版も同じファイルで確かめる）
   - `LocalizationTests` は既存のまま。新しい日本語の文言はすべて `en.lproj` に足してある（同じ規則のスクリプトで確認済み）
 
 ### コンパイルで引っかかるおそれがある箇所（Windows では確かめられなかった）
@@ -33,6 +35,7 @@ Scripts/test.sh             # 全テスト（既存 163 件 + 追加分）
 | `SplitApp/ContentView.swift` `StatusBar` | ViewBuilder の中の `let visible = ...` | `body` の先頭（`return` の前）へ出す |
 | `SplitApp/SidePanels.swift` `ExportInspector` | `Form` の中の `switch preview`（`case .unavailable: EmptyView()`） | `if case` に書き換える |
 | `SplitApp/Design.swift` `EmptyStateView` | memberwise init に `verbatimMessage` を追加（既定値 nil） | 明示的な `init` を書く |
+| `Tests/SplitCoreTests/SpecVectorTests.swift` | `catch .unknownVariable(let name)`（型付きの throws）、`ExportSettings.PixelRect` の memberwise init（`@testable` で見える想定） | `catch let failure as NameTemplate.Failure` に書き換える / 値を比べる形にする |
 | `Tests/SplitCoreTests/EdgeCaseTests.swift` | `mkfifo`（Darwin。Foundation 経由で見える想定） | `import Darwin` を足す |
 
 ## 2. 動作の確認（実際の画面で）
