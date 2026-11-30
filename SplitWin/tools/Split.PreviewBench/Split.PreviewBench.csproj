@@ -1,0 +1,15 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <!-- プレビュー方式の実験（手順 4）。配布物には含めない -->
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <TargetFramework>$(SplitWindowsTfm)</TargetFramework>
+    <TargetPlatformMinVersion>$(SplitMinWindows)</TargetPlatformMinVersion>
+    <RootNamespace>Split.PreviewBench</RootNamespace>
+    <!-- 従来の COM 相互運用（ComImport）を使う計測用の道具なので、AOT の検査と相互運用の命名規則は外す -->
+    <IsAotCompatible>false</IsAotCompatible>
+    <NoWarn>$(NoWarn);CA1031;CA1303;CA1707;CA1812;CA1815;CA2101;CA1401;SYSLIB1054;CA1060;CA5392;CA2201;CA1849;CA1305;CA1307;CA1002;CA1819;CA2000</NoWarn>
+  </PropertyGroup>
+  <ItemGroup>
+    <ProjectReference Include="..\..\src\Split.Media\Split.Media.csproj" />
+  </ItemGroup>
+</Project>

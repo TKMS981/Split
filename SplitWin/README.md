@@ -11,6 +11,7 @@ Split の Windows ネイティブ版（WinUI 3 / .NET 10）。macOS 版（`../Sp
 | `src/Split.Media` | メディアの基盤（net10.0-windows）: ffmpeg / ffprobe を探す・Job Object に入れて安全に起動・素材の情報・キーフレームの索引 |
 | `src/Split.App` | アプリ本体（WinUI 3、パッケージ化しない・Windows App SDK を同梱。x64 / ARM64） |
 | `tests/Split.Core.Tests` | xunit v3。`SpecVectorTests` が共通仕様のベクタ 384 件を 1 件ずつ確かめる |
+| `tools/Split.PreviewBench` | プレビュー方式の計測（手順 4。配布物に含めない） |
 | `tests/Split.Media.Tests` | ffmpeg の探し方・引数・無応答の判定・ffprobe の読み取り（純粋な部分）と、ffmpeg の lavfi で作った合成素材での実行（ffmpeg が無ければ飛ばす） |
 
 ## ビルドと確認
@@ -30,7 +31,7 @@ src\Split.App\bin\Debug\net10.0-windows10.0.26100.0\win-x64\Split.exe --smoke-te
 | 1 | WinUI 3 の土台（Mica・48px の帯・空の状態・日英の文字列・起動の確認） | 済 |
 | 2 | Split.Core をテスト先行で実装し、共通仕様のベクタ 384 件と照合 | 済 |
 | 3 | Split.Media の基盤（ffmpeg の安全な起動・Probe・キーフレームの索引） | 済 |
-| 4 | プレビュー方式の実験（MediaPlayerElement / IMFSourceReader） | 未 |
+| 4 | プレビュー方式の実験（MediaPlayerElement / IMFSourceReader） | 済（[docs/PREVIEW-EXPERIMENT.md](docs/PREVIEW-EXPERIMENT.md)） |
 | 5 | アプリの外枠（操作・インスペクタ・ドラッグ＆ドロップ・ショートカット） | 未 |
 | 6〜9 | タイムライン・書き出し・Windows との連携・配布 | 未 |
 
