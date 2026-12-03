@@ -36,7 +36,44 @@ public sealed class MediaProbe(FFmpegRunner runner)
         string json = await _runner.RunAsync(FFmpegTool.FFprobe,
             ["-v", "error", "-print_format", "json", "-show_format", "-show_streams", .. FFmpegArguments.Input(path)],
             new FFmpegRunOptions { StallTimeout = TimeSpan.FromSeconds(30) }, cancellationToken).ConfigureAwait(false);
-        return Parse(json, Path.GetExtension(path));
+        MediaInfo info = Parse(json, Path.GetExtension(path));
+        if (info.HasVideo)
+        {
+            // フレームの格子は「いちばん多いフレームの間隔」で決める（可変フレームレートの記録は平均も公称もずれる）
+            string durations = await _runner.RunAsync(FFmpegTool.FFprobe,
+                ["-v", "error", "-select_streams", "v:0", "-show_entries", "packet=duration_time", "-of", "csv=p=0", "-read_intervals", "%+#240",
+                 .. FFmpegArguments.Input(path)],
+                new FFmpegRunOptions { StallTimeout = TimeSpan.FromSeconds(30) }, cancellationToken).ConfigureAwait(false);
+            if (RateFromIntervals(durations) is FrameRate rate)
+            {
+                info = info with { FrameRate = rate };
+            }
+        }
+
+        return info;
+    }
+
+    /// <summary>パケットの長さ（秒）の一覧から、いちばん多い間隔のフレームレート（無ければ null）。</summary>
+    internal static FrameRate? RateFromIntervals(string csv)
+    {
+        ArgumentNullException.ThrowIfNull(csv);
+        var counts = new Dictionary<long, int>();
+        foreach (string line in csv.Split('\n', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries))
+        {
+            if (double.TryParse(line.TrimEnd(','), NumberStyles.Float, CultureInfo.InvariantCulture, out double seconds) && seconds > 0 && seconds < 10)
+            {
+                long micros = (long)Math.Round(seconds * 1_000_000);
+                counts[micros] = counts.GetValueOrDefault(micros) + 1;
+            }
+        }
+
+        if (counts.Count == 0)
+        {
+            return null;
+        }
+
+        long interval = counts.MaxBy(pair => pair.Value).Key;
+        return SnapToCommonRate(Split.Core.Time.FrameRate.Approximately(1_000_000.0 / interval));
     }
 
     /// <summary>ffprobe の JSON から読む（テストできるように分けたもの）。</summary>
@@ -87,7 +124,10 @@ public sealed class MediaProbe(FFmpegRunner runner)
                     VideoCodec = Text(stream, "codec_name"),
                     PixelFormat = Text(stream, "pix_fmt"),
                     BitDepth = Bounded(Number(stream, "bits_per_raw_sample") ?? BitDepthOf(Text(stream, "pix_fmt")), 1, 16, fallback: 8),
-                    FrameRate = average ?? nominal,
+                    // フレームの番号は公称のフレームレート（r_frame_rate）で数える（Mac 版の nominalFrameRate と同じ）。
+                    // 可変フレームレートのスマートフォンの動画は平均（29.649 など）だとフレームの格子からずれる。
+                    // 公称が使えない（240fps を超える時間の単位など）ときは平均
+                    FrameRate = SnapToCommonRate(nominal is { Fps: <= 240 } ? nominal : average ?? nominal),
                     IsVariableFrameRate = average is { } a && nominal is { } n && Math.Abs(a.Fps - n.Fps) > 0.01 * n.Fps,
                     Rotation = Rotation(stream),
                 };
@@ -214,6 +254,26 @@ public sealed class MediaProbe(FFmpegRunner runner)
 
         int clockwise = (int)Math.Round(-value) % 360;
         return clockwise < 0 ? clockwise + 360 : clockwise;
+    }
+
+    private static readonly FrameRate[] CommonRates =
+    [
+        new(24000, 1001), new(24), new(25), new(30000, 1001), new(30), new(48), new(50), new(60000, 1001), new(60), new(120), new(240),
+    ];
+
+    /// <summary>
+    /// 可変フレームレートの記録（スマートフォン・画面録画）は、公称も平均も少しずれた値になる（29.649・89/3 など）。
+    /// 一般的なフレームレートの 1.5% 以内ならそれにそろえる（フレームの格子はカメラの記録の間隔）。
+    /// </summary>
+    internal static FrameRate? SnapToCommonRate(FrameRate? rate)
+    {
+        if (rate is not FrameRate value)
+        {
+            return null;
+        }
+
+        FrameRate nearest = CommonRates.MinBy(common => Math.Abs(common.Fps - value.Fps));
+        return Math.Abs(nearest.Fps - value.Fps) <= nearest.Fps * 0.015 ? nearest : value;
     }
 
     private static double? BitDepthOf(string pixelFormat) =>

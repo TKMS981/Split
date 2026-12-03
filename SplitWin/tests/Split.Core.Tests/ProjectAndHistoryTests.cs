@@ -50,6 +50,20 @@ public sealed class EditSessionTests
     }
 }
 
+public sealed class CutRegionTests
+{
+    [Fact]
+    public void In_out_is_the_region_only_when_it_contains_the_cut()
+    {
+        var inOut = TimeRange.FromSeconds(1, 3);
+        MediaTime duration = MediaTime.FromSeconds(10);
+        Assert.Equal(inOut, CutPlanner.Region(inOut, MediaTime.FromSeconds(2), duration));
+        Assert.Equal(new TimeRange(MediaTime.Zero, duration), CutPlanner.Region(inOut, MediaTime.FromSeconds(5), duration));
+        Assert.Equal(new TimeRange(MediaTime.Zero, duration), CutPlanner.Region(inOut, MediaTime.FromSeconds(3), duration));   // 端は外
+        Assert.Equal(new TimeRange(MediaTime.Zero, duration), CutPlanner.Region(null, MediaTime.FromSeconds(2), duration));
+    }
+}
+
 public sealed class ProjectPathTests
 {
     private static PathEnvironment Environment(params string[] existing)

@@ -29,5 +29,6 @@
   <ItemGroup>
     <ProjectReference Include="..\Split.Core\Split.Core.csproj" />
     <ProjectReference Include="..\Split.Media\Split.Media.csproj" />
+    <ProjectReference Include="..\Split.Playback\Split.Playback.csproj" />
   </ItemGroup>
 </Project>

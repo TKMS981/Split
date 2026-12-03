@@ -11,6 +11,7 @@
     <Project Path="tests/Split.Playback.Tests/Split.Playback.Tests.csproj" />
   </Folder>
   <Folder Name="/tools/">
+    <Project Path="tools/Split.MediaCheck/Split.MediaCheck.csproj" />
     <Project Path="tools/Split.PreviewBench/Split.PreviewBench.csproj" />
   </Folder>
 </Solution>

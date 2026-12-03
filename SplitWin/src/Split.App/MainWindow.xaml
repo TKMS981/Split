@@ -1,37 +1,54 @@
 <Window
     x:Class="Split.App.MainWindow"
     xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
-    xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml">
+    xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+    xmlns:local="using:Split.App">
   <Window.SystemBackdrop>
     <MicaBackdrop />
   </Window.SystemBackdrop>
 
   <!-- Mac 版と同じ配置: 上段に「プレビュー（主役）| 右のインスペクタ」、その下にウィンドウ幅いっぱいの再生コントロールと
-       タイムライン、最下段にステータス。Mica は枠（タイトル帯・インスペクタ・下の帯）だけに見せ、プレビューは不透明の黒。 -->
-  <Grid x:Name="RootGrid" Background="Transparent">
+       タイムライン、最下段にステータス。Mica は枠だけに見せ、プレビューは不透明の黒。ファイルはウィンドウのどこへでもドロップできる -->
+  <Grid x:Name="RootGrid" Background="Transparent" AllowDrop="True" DragOver="OnDragOver" Drop="OnDrop" KeyDown="OnRootKeyDown">
     <Grid.RowDefinitions>
       <RowDefinition Height="Auto" />
       <RowDefinition Height="Auto" />
       <RowDefinition Height="*" />
       <RowDefinition Height="Auto" />
       <RowDefinition Height="Auto" />
+      <RowDefinition Height="Auto" />
     </Grid.RowDefinitions>
 
-    <!-- タイトル帯: Windows のタイトルバーと（後で足す）コマンドバーを 1 本の 48px の帯にする。右端の列はキャプションボタンの分 -->
+    <!-- タイトル帯（48px）: アプリ名と文書名・コマンドバー。右端はキャプションボタンの分 -->
     <Grid x:Name="TitleBand" Height="{StaticResource SplitTitleBarHeight}" Background="Transparent">
       <Grid.ColumnDefinitions>
-        <ColumnDefinition Width="*" />
+        <ColumnDefinition Width="Auto" />
+        <ColumnDefinition Width="Auto" />
+        <ColumnDefinition Width="*" MinWidth="{StaticResource SplitSpace12}" />
         <ColumnDefinition x:Name="CaptionColumn" Width="0" />
       </Grid.ColumnDefinitions>
-      <TextBlock x:Name="AppTitleText" x:Uid="AppTitleText" Style="{StaticResource CaptionTextBlockStyle}"
-                 Margin="16,0,8,0" VerticalAlignment="Center" TextTrimming="CharacterEllipsis"
+      <TextBlock x:Name="AppTitleText" x:Uid="AppTitleText" Style="{StaticResource CaptionTextBlockStyle}" Margin="16,0,12,0"
+                 VerticalAlignment="Center" TextTrimming="CharacterEllipsis" MaxWidth="360" IsHitTestVisible="False"
                  AutomationProperties.AutomationId="AppTitleText" />
+      <CommandBar x:Name="Toolbar" Grid.Column="1" Background="Transparent" DefaultLabelPosition="Right" IsDynamicOverflowEnabled="True"
+                  VerticalAlignment="Center">
+        <AppBarButton x:Name="OpenButton" x:Uid="OpenButton" Icon="OpenFile" Click="OnOpenClick" />
+        <AppBarButton x:Name="SaveButton" x:Uid="SaveButton" Icon="Save" Click="OnSaveClick" IsEnabled="False" />
+        <AppBarSeparator />
+        <AppBarButton x:Name="UndoButton" x:Uid="UndoButton" Icon="Undo" Click="OnUndoClick" IsEnabled="False" LabelPosition="Collapsed" />
+        <AppBarButton x:Name="RedoButton" x:Uid="RedoButton" Icon="Redo" Click="OnRedoClick" IsEnabled="False" LabelPosition="Collapsed" />
+        <AppBarSeparator />
+        <AppBarToggleButton x:Name="SnapToggle" x:Uid="SnapToggle" IsChecked="True" Click="OnSnapClick">
+          <AppBarToggleButton.Icon>
+            <FontIcon Glyph="&#xE7C5;" />
+          </AppBarToggleButton.Icon>
+        </AppBarToggleButton>
+      </CommandBar>
     </Grid>
 
-    <!-- ffmpeg が無いときの案内（同梱しないので、winget で入れてもらう）。閉じられる -->
+    <!-- ffmpeg が無いときの案内（同梱しないので winget で入れてもらう）。閉じられる -->
     <InfoBar x:Name="FFmpegMissingBar" x:Uid="FFmpegMissingBar" Grid.Row="1" Severity="Warning" IsOpen="False" IsClosable="True" Visibility="Collapsed"
-             Closed="OnFFmpegBarClosed"
-             Margin="16,0,16,8" AutomationProperties.AutomationId="FFmpegMissingBar">
+             Closed="OnFFmpegBarClosed" Margin="16,0,16,8" AutomationProperties.AutomationId="FFmpegMissingBar">
       <InfoBar.ActionButton>
         <Button x:Uid="FFmpegCopyCommandButton" Click="OnCopyWingetCommand" />
       </InfoBar.ActionButton>
@@ -43,45 +60,160 @@
         <ColumnDefinition Width="Auto" />
       </Grid.ColumnDefinitions>
 
-      <!-- プレビュー（舞台）。動画が無いあいだは空の状態を出す -->
-      <Border x:Name="Stage" Background="{ThemeResource SplitStageBrush}">
-        <StackPanel x:Name="EmptyState" MaxWidth="{StaticResource SplitEmptyStateMaxWidth}" Padding="{StaticResource SplitEmptyStatePadding}"
-                    Spacing="{StaticResource SplitSpace3}" HorizontalAlignment="Center" VerticalAlignment="Center">
-          <TextBlock x:Name="EmptyStateTitle" x:Uid="EmptyStateTitle" Style="{StaticResource SubtitleTextBlockStyle}"
-                     Foreground="{ThemeResource SplitStageTextBrush}" TextAlignment="Center" TextWrapping="Wrap"
-                     AutomationProperties.AutomationId="EmptyStateTitle" />
-          <TextBlock x:Uid="EmptyStateMessage" Style="{StaticResource BodyTextBlockStyle}"
-                     Foreground="{ThemeResource SplitStageSecondaryTextBrush}" TextAlignment="Center" TextWrapping="Wrap" />
-        </StackPanel>
-      </Border>
+      <!-- プレビュー。停止中はフレームサーバーの画像、再生中は MediaPlayer。キーボードの操作の受け手（起動時にここへフォーカスを置く） -->
+      <ContentControl x:Name="StageHost" IsTabStop="True" UseSystemFocusVisuals="False" HorizontalContentAlignment="Stretch"
+                      VerticalContentAlignment="Stretch" AutomationProperties.AutomationId="Stage" x:Uid="StageHost">
+        <Grid Background="{ThemeResource SplitStageBrush}" Tapped="OnStageTapped">
+          <Image x:Name="FrameImage" Stretch="Uniform" />
+          <MediaPlayerElement x:Name="PlayerElement" AreTransportControlsEnabled="False" Stretch="Uniform" Visibility="Collapsed" />
+          <StackPanel x:Name="EmptyState" MaxWidth="{StaticResource SplitEmptyStateMaxWidth}" Padding="{StaticResource SplitEmptyStatePadding}"
+                      Spacing="{StaticResource SplitSpace3}" HorizontalAlignment="Center" VerticalAlignment="Center">
+            <ProgressRing x:Name="LoadingRing" IsActive="False" Visibility="Collapsed" Foreground="{ThemeResource SplitStageTextBrush}" />
+            <TextBlock x:Name="EmptyStateTitle" x:Uid="EmptyStateTitle" Style="{StaticResource SubtitleTextBlockStyle}"
+                       Foreground="{ThemeResource SplitStageTextBrush}" TextAlignment="Center" TextWrapping="Wrap"
+                       AutomationProperties.AutomationId="EmptyStateTitle" />
+            <TextBlock x:Name="EmptyStateMessage" x:Uid="EmptyStateMessage" Style="{StaticResource BodyTextBlockStyle}"
+                       Foreground="{ThemeResource SplitStageSecondaryTextBrush}" TextAlignment="Center" TextWrapping="Wrap" IsTextSelectionEnabled="True" />
+            <Button x:Name="EmptyOpenButton" x:Uid="EmptyOpenButton" Style="{StaticResource AccentButtonStyle}" HorizontalAlignment="Center"
+                    Click="OnOpenClick" Margin="0,4,0,0" />
+          </StackPanel>
+        </Grid>
+      </ContentControl>
 
-      <!-- インスペクタ（右）: タブはクリップ・書き出し・クロップ・プロジェクト -->
-      <Grid Grid.Column="1" Width="{StaticResource SplitInspectorWidth}" Padding="{StaticResource SplitPanelPadding}" RowSpacing="{StaticResource SplitSpace3}">
+      <!-- インスペクタ（右）: クリップ・書き出し・クロップ・プロジェクト -->
+      <Grid Grid.Column="1" Width="{StaticResource SplitInspectorWidth}" Padding="16,12,16,16" RowSpacing="{StaticResource SplitSpace3}">
         <Grid.RowDefinitions>
           <RowDefinition Height="Auto" />
           <RowDefinition Height="*" />
         </Grid.RowDefinitions>
-        <SelectorBar x:Name="InspectorTabs" x:Uid="InspectorTabs">
-          <SelectorBarItem x:Uid="InspectorClipsTab" IsSelected="True" />
-          <SelectorBarItem x:Uid="InspectorExportTab" />
-          <SelectorBarItem x:Uid="InspectorCropTab" />
-          <SelectorBarItem x:Uid="InspectorProjectTab" />
+        <SelectorBar x:Name="InspectorTabs" x:Uid="InspectorTabs" SelectionChanged="OnInspectorTabChanged">
+          <SelectorBarItem x:Name="ClipsTab" x:Uid="InspectorClipsTab" IsSelected="True" />
+          <SelectorBarItem x:Name="ExportTab" x:Uid="InspectorExportTab" />
+          <SelectorBarItem x:Name="CropTab" x:Uid="InspectorCropTab" />
+          <SelectorBarItem x:Name="ProjectTab" x:Uid="InspectorProjectTab" />
         </SelectorBar>
-        <StackPanel Grid.Row="1" Spacing="{StaticResource SplitSpace2}" VerticalAlignment="Center">
-          <TextBlock x:Uid="InspectorEmptyTitle" Style="{StaticResource BodyStrongTextBlockStyle}" TextAlignment="Center" TextWrapping="Wrap" />
-          <TextBlock x:Uid="InspectorEmptyMessage" Style="{StaticResource CaptionTextBlockStyle}" TextAlignment="Center" TextWrapping="Wrap"
+
+        <!-- クリップ -->
+        <Grid x:Name="ClipsPanel" Grid.Row="1">
+          <ListView x:Name="ClipList" SelectionMode="Single" ItemClick="OnClipClick" IsItemClickEnabled="True">
+            <ListView.ItemTemplate>
+              <DataTemplate x:DataType="local:ClipRow">
+                <Grid ColumnSpacing="{StaticResource SplitSpace2}" Padding="0,6">
+                  <Grid.ColumnDefinitions>
+                    <ColumnDefinition Width="Auto" />
+                    <ColumnDefinition Width="*" />
+                    <ColumnDefinition Width="Auto" />
+                  </Grid.ColumnDefinitions>
+                  <CheckBox IsChecked="{x:Bind Enabled}" Tag="{x:Bind Id}" Click="OnClipCheckClick" MinWidth="0" VerticalAlignment="Top"
+                            x:Uid="ClipEnabledCheck" />
+                  <StackPanel Grid.Column="1" Spacing="2">
+                    <TextBox Text="{x:Bind Name}" Tag="{x:Bind Id}" x:Uid="ClipNameBox" LostFocus="OnClipNameLostFocus" KeyDown="OnClipNameKeyDown" />
+                    <TextBlock Text="{x:Bind Range}" Style="{StaticResource CaptionTextBlockStyle}" FontFamily="Consolas"
+                               Foreground="{ThemeResource TextFillColorSecondaryBrush}" />
+                  </StackPanel>
+                  <StackPanel Grid.Column="2" Spacing="2" HorizontalAlignment="Right">
+                    <TextBlock Text="{x:Bind Duration}" Style="{StaticResource CaptionTextBlockStyle}" FontFamily="Consolas" HorizontalAlignment="Right" />
+                    <Button Tag="{x:Bind Id}" Click="OnClipRemoveClick" x:Uid="ClipRemoveButton" Padding="6,2" HorizontalAlignment="Right">
+                      <FontIcon Glyph="&#xE74D;" FontSize="12" />
+                    </Button>
+                  </StackPanel>
+                </Grid>
+              </DataTemplate>
+            </ListView.ItemTemplate>
+          </ListView>
+          <StackPanel x:Name="ClipsEmpty" Spacing="{StaticResource SplitSpace2}" VerticalAlignment="Center" Padding="8,0">
+            <TextBlock x:Name="ClipsEmptyTitle" Style="{StaticResource BodyStrongTextBlockStyle}" TextAlignment="Center" TextWrapping="Wrap" />
+            <TextBlock x:Name="ClipsEmptyMessage" Style="{StaticResource CaptionTextBlockStyle}" TextAlignment="Center" TextWrapping="Wrap"
+                       Foreground="{ThemeResource TextFillColorSecondaryBrush}" />
+          </StackPanel>
+        </Grid>
+
+        <!-- 書き出し（手順 7 で作る）: 今の状態と、プロジェクトの保存先の確認だけ -->
+        <StackPanel x:Name="ExportPanel" Grid.Row="1" Spacing="{StaticResource SplitSpace3}" Visibility="Collapsed">
+          <TextBlock x:Name="ExportTitle" Style="{StaticResource BodyStrongTextBlockStyle}" TextWrapping="Wrap" />
+          <TextBlock x:Name="ExportMessage" Style="{StaticResource CaptionTextBlockStyle}" TextWrapping="Wrap"
+                     Foreground="{ThemeResource TextFillColorSecondaryBrush}" />
+          <TextBlock x:Name="ExportFolderText" Style="{StaticResource CaptionTextBlockStyle}" TextWrapping="Wrap" IsTextSelectionEnabled="True" />
+          <InfoBar x:Name="ExportConfirmBar" x:Uid="ExportConfirmBar" Severity="Informational" IsClosable="False" IsOpen="False" />
+        </StackPanel>
+
+        <!-- クロップ（手順 7 で作る） -->
+        <StackPanel x:Name="CropPanel" Grid.Row="1" Spacing="{StaticResource SplitSpace2}" VerticalAlignment="Center" Visibility="Collapsed" Padding="8,0">
+          <TextBlock x:Name="CropTitle" Style="{StaticResource BodyStrongTextBlockStyle}" TextAlignment="Center" TextWrapping="Wrap" />
+          <TextBlock x:Name="CropMessage" Style="{StaticResource CaptionTextBlockStyle}" TextAlignment="Center" TextWrapping="Wrap"
                      Foreground="{ThemeResource TextFillColorSecondaryBrush}" />
         </StackPanel>
+
+        <!-- プロジェクト -->
+        <ScrollViewer x:Name="ProjectPanel" Grid.Row="1" Visibility="Collapsed">
+          <StackPanel Spacing="{StaticResource SplitSpace3}">
+            <StackPanel x:Name="ProjectEmpty" Spacing="{StaticResource SplitSpace2}" Padding="8,48,8,0">
+              <TextBlock x:Uid="ProjectEmptyTitle" Style="{StaticResource BodyStrongTextBlockStyle}" TextAlignment="Center" TextWrapping="Wrap" />
+              <TextBlock x:Uid="ProjectEmptyMessage" Style="{StaticResource CaptionTextBlockStyle}" TextAlignment="Center" TextWrapping="Wrap"
+                         Foreground="{ThemeResource TextFillColorSecondaryBrush}" />
+            </StackPanel>
+            <StackPanel x:Name="ProjectDetails" Spacing="{StaticResource SplitSpace3}" Visibility="Collapsed">
+              <StackPanel Spacing="2">
+                <TextBlock x:Uid="ProjectFileLabel" Style="{StaticResource CaptionTextBlockStyle}" Foreground="{ThemeResource TextFillColorSecondaryBrush}" />
+                <TextBlock x:Name="ProjectFileText" Style="{StaticResource BodyTextBlockStyle}" TextTrimming="CharacterEllipsis" />
+                <TextBlock x:Name="ProjectStateText" Style="{StaticResource CaptionTextBlockStyle}" Foreground="{ThemeResource TextFillColorSecondaryBrush}" />
+              </StackPanel>
+              <StackPanel Orientation="Horizontal" Spacing="{StaticResource SplitSpace2}">
+                <Button x:Uid="ProjectSaveButton" Click="OnSaveClick" />
+                <Button x:Uid="ProjectSaveAsButton" Click="OnSaveAsClick" />
+              </StackPanel>
+              <TextBlock x:Uid="ProjectMediaHeader" Style="{StaticResource BodyStrongTextBlockStyle}" Margin="0,8,0,0" />
+              <TextBlock x:Name="MediaDetailsText" Style="{StaticResource CaptionTextBlockStyle}" TextWrapping="Wrap" IsTextSelectionEnabled="True" />
+            </StackPanel>
+          </StackPanel>
+        </ScrollViewer>
       </Grid>
     </Grid>
 
-    <!-- 再生コントロールとタイムライン（後の手順で作る）。上に区切りの線 -->
-    <Border Grid.Row="3" Height="{StaticResource SplitTimelineHeight}" BorderBrush="{ThemeResource DividerStrokeColorDefaultBrush}" BorderThickness="0,1,0,0" />
+    <!-- 再生コントロール -->
+    <Grid Grid.Row="3" Padding="16,8" ColumnSpacing="{StaticResource SplitSpace3}" BorderBrush="{ThemeResource DividerStrokeColorDefaultBrush}" BorderThickness="0,1,0,0">
+      <Grid.ColumnDefinitions>
+        <ColumnDefinition Width="Auto" />
+        <ColumnDefinition Width="Auto" />
+        <ColumnDefinition Width="*" />
+        <ColumnDefinition Width="Auto" />
+      </Grid.ColumnDefinitions>
+      <StackPanel Orientation="Horizontal" Spacing="{StaticResource SplitSpace1}">
+        <Button x:Name="StepBackButton" x:Uid="StepBackButton" Click="OnStepBackClick" Style="{StaticResource SubtleButtonStyle}" IsEnabled="False">
+          <FontIcon Glyph="&#xE892;" FontSize="16" />
+        </Button>
+        <Button x:Name="PlayButton" x:Uid="PlayButton" Click="OnPlayClick" Style="{StaticResource SubtleButtonStyle}" IsEnabled="False">
+          <FontIcon x:Name="PlayIcon" Glyph="&#xE768;" FontSize="16" />
+        </Button>
+        <Button x:Name="StepForwardButton" x:Uid="StepForwardButton" Click="OnStepForwardClick" Style="{StaticResource SubtleButtonStyle}" IsEnabled="False">
+          <FontIcon Glyph="&#xE893;" FontSize="16" />
+        </Button>
+      </StackPanel>
+      <TextBlock x:Name="PositionText" Grid.Column="1" Style="{StaticResource BodyTextBlockStyle}" FontFamily="Consolas" VerticalAlignment="Center"
+                 Text="00:00:00.000" AutomationProperties.AutomationId="PositionText" />
+      <StackPanel Grid.Column="3" Orientation="Horizontal" Spacing="{StaticResource SplitSpace2}">
+        <Button x:Name="InButton" x:Uid="InButton" Click="OnInClick" IsEnabled="False" />
+        <TextBox x:Name="InBox" x:Uid="InBox" Width="116" FontFamily="Consolas" IsEnabled="False" KeyDown="OnTimecodeKeyDown" LostFocus="OnTimecodeLostFocus" />
+        <Button x:Name="OutButton" x:Uid="OutButton" Click="OnOutClick" IsEnabled="False" />
+        <TextBox x:Name="OutBox" x:Uid="OutBox" Width="116" FontFamily="Consolas" IsEnabled="False" KeyDown="OnTimecodeKeyDown" LostFocus="OnTimecodeLostFocus" />
+        <TextBlock x:Name="RangeDurationText" Style="{StaticResource CaptionTextBlockStyle}" FontFamily="Consolas" VerticalAlignment="Center" MinWidth="64"
+                   Foreground="{ThemeResource TextFillColorSecondaryBrush}" />
+        <Button x:Name="AddClipButton" x:Uid="AddClipButton" Click="OnAddClipClick" IsEnabled="False" Style="{StaticResource AccentButtonStyle}" />
+        <Button x:Name="CutButton" x:Uid="CutButton" Click="OnCutClick" IsEnabled="False" />
+      </StackPanel>
+    </Grid>
+
+    <!-- タイムライン（手順 6 で作り込む）: クリップと In/Out の帯、再生ヘッド、スクラブ -->
+    <Grid Grid.Row="4" Height="{StaticResource SplitTimelineHeight}" Padding="16,4,16,8">
+      <Canvas x:Name="TimelineCanvas" Background="Transparent" SizeChanged="OnTimelineSizeChanged"
+              PointerPressed="OnTimelinePointerPressed" PointerMoved="OnTimelinePointerMoved" PointerReleased="OnTimelinePointerReleased"
+              AutomationProperties.AutomationId="Timeline" x:Uid="Timeline" />
+    </Grid>
 
     <!-- ステータス -->
-    <Border Grid.Row="4" Height="{StaticResource SplitStatusBarHeight}" BorderBrush="{ThemeResource DividerStrokeColorDefaultBrush}" BorderThickness="0,1,0,0" Padding="16,0">
-      <TextBlock x:Name="StatusText" Style="{StaticResource CaptionTextBlockStyle}" VerticalAlignment="Center"
-                 Foreground="{ThemeResource TextFillColorSecondaryBrush}" />
+    <Border Grid.Row="5" Height="{StaticResource SplitStatusBarHeight}" BorderBrush="{ThemeResource DividerStrokeColorDefaultBrush}" BorderThickness="0,1,0,0" Padding="16,0">
+      <TextBlock x:Name="StatusText" Style="{StaticResource CaptionTextBlockStyle}" VerticalAlignment="Center" TextTrimming="CharacterEllipsis"
+                 Foreground="{ThemeResource TextFillColorSecondaryBrush}" AutomationProperties.AutomationId="StatusText" />
     </Border>
   </Grid>
 </Window>

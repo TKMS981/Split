@@ -146,7 +146,7 @@ public sealed class MediaProbeParseTests
         MediaInfo info = MediaProbe.Parse(json, ".MP4");
         Assert.Equal(MediaProbe.MaxPixelDimension, info.Width);
         Assert.Equal(720, info.Height);
-        Assert.Equal(new FrameRate(30, 1), info.FrameRate);   // 平均の 1e-6 fps は範囲外なので公称を使う
+        Assert.Equal(new FrameRate(30, 1), info.FrameRate);   // 公称（r_frame_rate）を使う
         Assert.Equal(90, info.Rotation);
         Assert.Equal(10, info.BitDepth);
         Assert.Equal(0, info.AudioSampleRate);
@@ -167,6 +167,26 @@ public sealed class MediaProbeParseTests
         Assert.True(info.HasAudio);
         Assert.Throws<MediaProbeException>(() => MediaProbe.Parse("""{"format": {"duration": "0"}, "streams": []}""", ".mp4"));
         Assert.Throws<MediaProbeException>(() => MediaProbe.Parse("not json", ".mp4"));
+    }
+
+    [Theory]
+    [InlineData(29.85, 30000, 1001)]   // 29.97 と 30 は率だけでは区別できない（いちばん近い方）。間隔から決めるのが主（下）
+    [InlineData(30.2, 30, 1)]
+    [InlineData(59.7, 60000, 1001)]
+    [InlineData(24.2, 24, 1)]
+    [InlineData(12.5, 12500, 1000)]
+    [InlineData(27, 27, 1)]
+    public void Rates_near_a_common_rate_snap_to_the_nearest_one(double fps, long numerator, long denominator) =>
+        Assert.Equal(new FrameRate(numerator, denominator), MediaProbe.SnapToCommonRate(FrameRate.Approximately(fps)));
+
+    [Fact]
+    public void The_most_common_frame_interval_decides_the_rate()
+    {
+        // iPhone（時間の単位 1/600、間隔 20 = 30fps）に、ときどき抜けたフレーム（間隔 40）が混じる
+        string csv = string.Join("\n", Enumerable.Repeat("0.033333", 50).Concat(Enumerable.Repeat("0.066667", 4))) + "\n";
+        Assert.Equal(new FrameRate(30), MediaProbe.RateFromIntervals(csv));
+        Assert.Equal(new FrameRate(30000, 1001), MediaProbe.RateFromIntervals("0.033367\n0.033367\n0.033367,\n"));
+        Assert.Null(MediaProbe.RateFromIntervals("N/A\n"));
     }
 
     [Fact]
@@ -222,6 +242,24 @@ public sealed class FFmpegIntegrationTests
         MediaInfo info = await new MediaProbe(SyntheticMedia.Runner).ProbeAsync(path, TestContext.Current.CancellationToken);
         Assert.Contains(info.Rotation, QuarterTurns);
         Assert.Equal((360, 640), info.DisplaySize);
+    }
+
+    [Fact]
+    public async Task Variable_frame_rate_files_use_the_recording_interval()
+    {
+        // 30fps で撮って 15 枚に 1 枚を落とした（可変フレームレート。平均は 28fps）
+        string path = Path.Combine(SyntheticMedia.Directory, "vfr.mp4");
+        if (!File.Exists(path))
+        {
+            Directory.CreateDirectory(SyntheticMedia.Directory);
+            await SyntheticMedia.Runner.RunAsync(FFmpegTool.FFmpeg,
+                ["-y", "-f", "lavfi", "-i", "testsrc2=size=320x180:rate=30:duration=4", "-vf", "select='not(eq(mod(n\\,15)\\,7))'",
+                 "-fps_mode", "passthrough", "-c:v", "libx264", "-preset", "ultrafast", FFmpegArguments.File(path)],
+                cancellationToken: TestContext.Current.CancellationToken);
+        }
+
+        MediaInfo info = await new MediaProbe(SyntheticMedia.Runner).ProbeAsync(path, TestContext.Current.CancellationToken);
+        Assert.Equal(new FrameRate(30), info.FrameRate);
     }
 
     [Fact]

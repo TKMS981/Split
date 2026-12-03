@@ -32,16 +32,118 @@
   <resheader name="reader"><value>System.Resources.ResXResourceReader, System.Windows.Forms, Version=4.0.0.0, Culture=neutral, PublicKeyToken=b77a5c561934e089</value></resheader>
   <resheader name="writer"><value>System.Resources.ResXResourceWriter, System.Windows.Forms, Version=4.0.0.0, Culture=neutral, PublicKeyToken=b77a5c561934e089</value></resheader>
   <data name="AppTitleText.Text" xml:space="preserve"><value>Split</value></data>
+  <data name="OpenButton.Label" xml:space="preserve"><value>開く</value></data>
+  <data name="SaveButton.Label" xml:space="preserve"><value>保存</value></data>
+  <data name="UndoButton.Label" xml:space="preserve"><value>取り消す</value></data>
+  <data name="RedoButton.Label" xml:space="preserve"><value>やり直す</value></data>
+  <data name="SnapToggle.Label" xml:space="preserve"><value>キーフレームに吸着</value></data>
+  <data name="FFmpegMissingBar.Title" xml:space="preserve"><value>ffmpeg が見つかりません</value></data>
+  <data name="FFmpegMissingMessage" xml:space="preserve"><value>MKV / WebM などの読み込みと書き出しに必要です。ターミナルで {0} を実行してから、Split を開き直してください。</value></data>
+  <data name="FFmpegCopyCommandButton.Content" xml:space="preserve"><value>コマンドをコピー</value></data>
+  <data name="StageHost.[using:Microsoft.UI.Xaml.Automation]AutomationProperties.Name" xml:space="preserve"><value>プレビュー</value></data>
   <data name="EmptyStateTitle.Text" xml:space="preserve"><value>動画をここへドロップ</value></data>
-  <data name="EmptyStateMessage.Text" xml:space="preserve"><value>フォルダをドロップすると、中の動画を 1 本のタイムラインにつなげます。</value></data>
+  <data name="EmptyStateMessage.Text" xml:space="preserve"><value>または「動画を開く…」から選びます。プロジェクト（.splitproj）も開けます。</value></data>
+  <data name="EmptyOpenButton.Content" xml:space="preserve"><value>動画を開く…</value></data>
+  <data name="Empty_LoadingTitle" xml:space="preserve"><value>読み込み中…</value></data>
+  <data name="Empty_ErrorTitle" xml:space="preserve"><value>開けませんでした</value></data>
   <data name="InspectorTabs.[using:Microsoft.UI.Xaml.Automation]AutomationProperties.Name" xml:space="preserve"><value>インスペクタのタブ</value></data>
   <data name="InspectorClipsTab.Text" xml:space="preserve"><value>クリップ</value></data>
   <data name="InspectorExportTab.Text" xml:space="preserve"><value>書き出し</value></data>
   <data name="InspectorCropTab.Text" xml:space="preserve"><value>クロップ</value></data>
   <data name="InspectorProjectTab.Text" xml:space="preserve"><value>プロジェクト</value></data>
-  <data name="InspectorEmptyTitle.Text" xml:space="preserve"><value>動画が開かれていません</value></data>
-  <data name="InspectorEmptyMessage.Text" xml:space="preserve"><value>動画を開くと、切り出したクリップがここに並びます。</value></data>
-  <data name="FFmpegMissingBar.Title" xml:space="preserve"><value>ffmpeg が見つかりません</value></data>
-  <data name="FFmpegMissingMessage" xml:space="preserve"><value>MKV / WebM などの読み込みと書き出しに必要です。ターミナルで {0} を実行してから、Split を開き直してください。</value></data>
-  <data name="FFmpegCopyCommandButton.Content" xml:space="preserve"><value>コマンドをコピー</value></data>
+  <data name="ClipEnabledCheck.[using:Microsoft.UI.Xaml.Automation]AutomationProperties.Name" xml:space="preserve"><value>書き出しの対象に含める</value></data>
+  <data name="ClipNameBox.PlaceholderText" xml:space="preserve"><value>自動命名</value></data>
+  <data name="ClipRemoveButton.[using:Microsoft.UI.Xaml.Automation]AutomationProperties.Name" xml:space="preserve"><value>削除</value></data>
+  <data name="Clips_NoVideoTitle" xml:space="preserve"><value>動画が開かれていません</value></data>
+  <data name="Clips_NoVideoMessage" xml:space="preserve"><value>動画を開くと、切り出したクリップがここに並びます。</value></data>
+  <data name="Clips_EmptyTitle" xml:space="preserve"><value>クリップはまだありません</value></data>
+  <data name="Clips_EmptyMessage" xml:space="preserve"><value>In と Out を決めて A キーで追加するか、再生ヘッドの位置で Ctrl+B を押して分割します。</value></data>
+  <data name="Export_NoVideoTitle" xml:space="preserve"><value>書き出す動画がありません</value></data>
+  <data name="Export_NoVideoMessage" xml:space="preserve"><value>動画を開くと、ここで書き出し方法を設定できます。</value></data>
+  <data name="Export_NotYetTitle" xml:space="preserve"><value>書き出しは次の段階で使えるようになります</value></data>
+  <data name="Export_NotYetMessage" xml:space="preserve"><value>今はクリップの切り出しとプロジェクトの保存ができます。書き出しの設定は手順 7 で追加します。</value></data>
+  <data name="Export_Folder" xml:space="preserve"><value>保存先: {0}</value></data>
+  <data name="Export_SourceFolder" xml:space="preserve"><value>元の動画と同じフォルダ</value></data>
+  <data name="ExportConfirmBar.Title" xml:space="preserve"><value>プロジェクトに保存されていた場所です</value></data>
+  <data name="ExportConfirmBar.Message" xml:space="preserve"><value>最初の書き出しの前に、この場所でよいかを確認します。</value></data>
+  <data name="Crop_NoVideoTitle" xml:space="preserve"><value>切り抜く動画がありません</value></data>
+  <data name="Crop_NoVideoMessage" xml:space="preserve"><value>動画を開くと、書き出す範囲を切り抜けます。</value></data>
+  <data name="Crop_NotYetTitle" xml:space="preserve"><value>クロップは次の段階で使えるようになります</value></data>
+  <data name="Crop_NotYetMessage" xml:space="preserve"><value>書き出しと一緒に手順 7 で追加します。</value></data>
+  <data name="ProjectEmptyTitle.Text" xml:space="preserve"><value>プロジェクトがありません</value></data>
+  <data name="ProjectEmptyMessage.Text" xml:space="preserve"><value>動画を開いて編集すると、プロジェクトとして保存できます。</value></data>
+  <data name="ProjectFileLabel.Text" xml:space="preserve"><value>ファイル</value></data>
+  <data name="ProjectSaveButton.Content" xml:space="preserve"><value>保存</value></data>
+  <data name="ProjectSaveAsButton.Content" xml:space="preserve"><value>別名で保存…</value></data>
+  <data name="ProjectMediaHeader.Text" xml:space="preserve"><value>素材</value></data>
+  <data name="Project_Unsaved" xml:space="preserve"><value>未保存</value></data>
+  <data name="Project_Dirty" xml:space="preserve"><value>未保存の変更あり</value></data>
+  <data name="Project_Clean" xml:space="preserve"><value>保存済み</value></data>
+  <data name="ProjectFileType" xml:space="preserve"><value>Split プロジェクト</value></data>
+  <data name="Media_Duration" xml:space="preserve"><value>長さ {0}</value></data>
+  <data name="Media_Video" xml:space="preserve"><value>{0} × {1} · {2} fps · {3}</value></data>
+  <data name="Media_NoVideo" xml:space="preserve"><value>映像なし</value></data>
+  <data name="Media_PreviewProxy" xml:space="preserve"><value>プレビュー: プロキシ（そのままでは表示できない形式のため。書き出しは元の動画から）</value></data>
+  <data name="Media_PreviewDirect" xml:space="preserve"><value>プレビュー: 元の動画</value></data>
+  <data name="Media_DecodeHardware" xml:space="preserve"><value>デコード: ハードウェア</value></data>
+  <data name="Media_DecodeSoftware" xml:space="preserve"><value>デコード: ソフトウェア</value></data>
+  <data name="Media_Keyframes" xml:space="preserve"><value>キーフレーム {0} 個</value></data>
+  <data name="Media_KeyframesUnknown" xml:space="preserve"><value>キーフレーム: 不明（ffmpeg が必要）</value></data>
+  <data name="StepBackButton.[using:Microsoft.UI.Xaml.Automation]AutomationProperties.Name" xml:space="preserve"><value>1 フレーム戻る (←)</value></data>
+  <data name="PlayButton.[using:Microsoft.UI.Xaml.Automation]AutomationProperties.Name" xml:space="preserve"><value>再生 / 一時停止 (Space)</value></data>
+  <data name="StepForwardButton.[using:Microsoft.UI.Xaml.Automation]AutomationProperties.Name" xml:space="preserve"><value>1 フレーム進む (→)</value></data>
+  <data name="InButton.Content" xml:space="preserve"><value>In</value></data>
+  <data name="OutButton.Content" xml:space="preserve"><value>Out</value></data>
+  <data name="InBox.PlaceholderText" xml:space="preserve"><value>In</value></data>
+  <data name="OutBox.PlaceholderText" xml:space="preserve"><value>Out</value></data>
+  <data name="AddClipButton.Content" xml:space="preserve"><value>クリップに追加 (A)</value></data>
+  <data name="CutButton.Content" xml:space="preserve"><value>ここでカット (Ctrl+B)</value></data>
+  <data name="Timeline.[using:Microsoft.UI.Xaml.Automation]AutomationProperties.Name" xml:space="preserve"><value>タイムライン</value></data>
+  <data name="Timecode_Help" xml:space="preserve"><value>時刻を入力して Enter で確定（例: 01:23.500）</value></data>
+  <data name="Timecode_TooLong" xml:space="preserve"><value>時間が長すぎます（999999 時間まで）。</value></data>
+  <data name="Timecode_Invalid" xml:space="preserve"><value>時刻として読めません。例: 01:23.500 / 1:02:03 / 75.5</value></data>
+  <data name="Undo_Named" xml:space="preserve"><value>取り消す: {0} (Ctrl+Z)</value></data>
+  <data name="Undo_Plain" xml:space="preserve"><value>取り消す (Ctrl+Z)</value></data>
+  <data name="Redo_Named" xml:space="preserve"><value>やり直す: {0} (Ctrl+Y)</value></data>
+  <data name="Redo_Plain" xml:space="preserve"><value>やり直す (Ctrl+Y)</value></data>
+  <data name="MissingDialog_Title" xml:space="preserve"><value>見つからないファイルがあります</value></data>
+  <data name="MissingDialog_Message" xml:space="preserve"><value>残りのファイルだけで開きますか？</value></data>
+  <data name="MissingDialog_Open" xml:space="preserve"><value>開く</value></data>
+  <data name="Dialog_Cancel" xml:space="preserve"><value>キャンセル</value></data>
+  <data name="Edit_SetIn" xml:space="preserve"><value>In 点の設定</value></data>
+  <data name="Edit_SetOut" xml:space="preserve"><value>Out 点の設定</value></data>
+  <data name="Edit_AddClip" xml:space="preserve"><value>クリップの追加</value></data>
+  <data name="Edit_Cut" xml:space="preserve"><value>カット</value></data>
+  <data name="Edit_Check" xml:space="preserve"><value>チェックを入れる</value></data>
+  <data name="Edit_Uncheck" xml:space="preserve"><value>チェックを外す</value></data>
+  <data name="Edit_Rename" xml:space="preserve"><value>名前の変更</value></data>
+  <data name="Edit_Remove" xml:space="preserve"><value>削除</value></data>
+  <data name="Status_Loading" xml:space="preserve"><value>読み込み中: {0}</value></data>
+  <data name="Status_MakingProxy" xml:space="preserve"><value>プレビュー用の写しを作っています… {0}%</value></data>
+  <data name="Status_ProxySuffix" xml:space="preserve"><value>（プロキシで表示）</value></data>
+  <data name="Status_CannotOpen" xml:space="preserve"><value>{0} を開けません。壊れているか、対応していない形式です。</value></data>
+  <data name="Status_CannotOpenBecause" xml:space="preserve"><value>{0} を開けません: {1}</value></data>
+  <data name="Status_NeedsFFmpegToOpen" xml:space="preserve"><value>{0} はこのままでは表示できない形式です。ffmpeg を入れると、プレビュー用の写しを作って開けます（{1}）。</value></data>
+  <data name="Status_DecodeFailed" xml:space="preserve"><value>フレームを読めませんでした: {0}</value></data>
+  <data name="Status_FolderNotYet" xml:space="preserve"><value>フォルダ（連続タイムライン）はまだ開けません。動画ファイルをドロップしてください。</value></data>
+  <data name="Status_MultipleSourcesNotYet" xml:space="preserve"><value>このプロジェクトは複数の動画をつないでいます。連続タイムラインはまだ開けないので、最初の動画だけを開きました。</value></data>
+  <data name="Status_ProjectOpenFailed" xml:space="preserve"><value>プロジェクトを開けません: {0}</value></data>
+  <data name="Status_ProjectNoSources" xml:space="preserve"><value>プロジェクトの動画が見つかりません: {0}</value></data>
+  <data name="Status_ClipsAdjusted" xml:space="preserve"><value>動画の長さに合わないクリップを調整しました（除外 {0} 件・短縮 {1} 件）。取り消すには保存せずに閉じてください。</value></data>
+  <data name="Project_NewerFormat" xml:space="preserve"><value>このプロジェクトは新しい版の Split で作られています (format {0})。Split を更新してから開いてください。</value></data>
+  <data name="Project_TooLarge" xml:space="preserve"><value>プロジェクトファイルが大きすぎます（32MB まで）。動画ではなく .splitproj を選んでください。</value></data>
+  <data name="Project_NotAFile" xml:space="preserve"><value>プロジェクトとして開けるのは通常のファイルだけです（フォルダなどは開けません）。</value></data>
+  <data name="Project_Malformed" xml:space="preserve"><value>プロジェクトファイルを読み取れません。壊れているか、Split のプロジェクトではありません。</value></data>
+  <data name="Status_In" xml:space="preserve"><value>In 点: {0}</value></data>
+  <data name="Status_Out" xml:space="preserve"><value>Out 点: {0}</value></data>
+  <data name="Status_NeedInOut" xml:space="preserve"><value>In と Out を決めてから追加してください。</value></data>
+  <data name="Status_RangeTooShort" xml:space="preserve"><value>区間が短すぎます (In 点と Out 点を離してください)。</value></data>
+  <data name="Status_ClipAdded" xml:space="preserve"><value>クリップを追加しました（{0} 件）。</value></data>
+  <data name="Status_CannotCutHere" xml:space="preserve"><value>ここでは切れません（端に近すぎるか、範囲の外です）。</value></data>
+  <data name="Status_Cut" xml:space="preserve"><value>{0} でカットしました。</value></data>
+  <data name="Status_Undone" xml:space="preserve"><value>取り消しました: {0}</value></data>
+  <data name="Status_Redone" xml:space="preserve"><value>やり直しました: {0}</value></data>
+  <data name="Status_NothingToSave" xml:space="preserve"><value>保存する内容がありません。先に動画を開いてください。</value></data>
+  <data name="Status_SaveFailed" xml:space="preserve"><value>保存できませんでした: {0}</value></data>
+  <data name="Status_Saved" xml:space="preserve"><value>プロジェクトを保存しました: {0}</value></data>
 </root>

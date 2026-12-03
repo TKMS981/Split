@@ -15,6 +15,13 @@ public sealed record CutPlan(MediaTime At, MediaTime Raw, MediaTime Low, MediaTi
 /// <summary>t の位置で切るとき、何をどこで分けるかを決める（spec/SPEC-CORE.md §5.2）。</summary>
 public static class CutPlanner
 {
+    /// <summary>
+    /// 未登録の区間を探す範囲。In と Out が両方あり、その内側（端を含まない）に t があれば In〜Out、そうでなければタイムライン全体
+    /// （Mac 版の EditorModel.cutPlan と同じ）。
+    /// </summary>
+    public static TimeRange Region(TimeRange? inOut, MediaTime time, MediaTime duration) =>
+        inOut is TimeRange range && range.ContainsStrictly(time) ? range : new TimeRange(MediaTime.Zero, duration);
+
     public static CutPlan? Plan(IReadOnlyList<Clip> clips, MediaTime time, TimeRange region, CutSnapper? snap = null)
     {
         ArgumentNullException.ThrowIfNull(clips);
