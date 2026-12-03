@@ -36,6 +36,60 @@ public sealed class EditState
 
     public int IndexOf(Guid id) => _clips.FindIndex(c => c.Id == id);
 
+    /// <summary>写し（Undo の記録用）。</summary>
+    public EditState Clone()
+    {
+        var copy = new EditState { InPoint = InPoint, OutPoint = OutPoint, LastSeq = LastSeq };
+        copy._clips.AddRange(_clips);
+        return copy;
+    }
+
+    /// <summary>中身が同じか（クリップの並び・In/Out・最後の番号）。</summary>
+    public bool ContentEquals(EditState other)
+    {
+        ArgumentNullException.ThrowIfNull(other);
+        return InPoint == other.InPoint && OutPoint == other.OutPoint && LastSeq == other.LastSeq && _clips.SequenceEqual(other._clips);
+    }
+
+    public int EnabledCount => _clips.Count(c => c.Enabled);
+
+    public MediaTime EnabledDuration => _clips.Where(c => c.Enabled).Aggregate(MediaTime.Zero, (sum, c) => sum + c.Duration);
+
+    public void Remove(Guid id) => _clips.RemoveAll(c => c.Id == id);
+
+    public void RemoveAll()
+    {
+        _clips.Clear();
+        LastSeq = 0;
+    }
+
+    public void SetEnabled(Guid id, bool enabled)
+    {
+        int index = IndexOf(id);
+        if (index >= 0)
+        {
+            _clips[index] = _clips[index] with { Enabled = enabled };
+        }
+    }
+
+    public void Rename(Guid id, string name)
+    {
+        int index = IndexOf(id);
+        if (index >= 0)
+        {
+            _clips[index] = _clips[index] with { Name = Text.TextRules.TrimWhitespaceAndNewlines(name ?? "") };
+        }
+    }
+
+    public void SetNote(Guid id, string note)
+    {
+        int index = IndexOf(id);
+        if (index >= 0)
+        {
+            _clips[index] = _clips[index] with { Note = Text.TextRules.TrimWhitespaceAndNewlines(note ?? "") };
+        }
+    }
+
     /// <summary>末尾に追加し、その番号を返す。Seq が 0 以下なら新しい通し番号を振る。</summary>
     public int Add(Clip clip)
     {

@@ -92,9 +92,70 @@ public sealed class ProjectFile
 
     public bool Loop { get; set; }
 
-    /// <summary>JSON から読む。読めなければ <see cref="ProjectFileException"/>。</summary>
-    public static ProjectFile Decode(ReadOnlyMemory<byte> data)
+    /// <summary>元ファイル（見つからないものも、見つからない場所のまま入る）</summary>
+    public List<string> Sources { get; } = [];
+
+    /// <summary>保存先のフォルダ（null なら元の動画と同じフォルダ）</summary>
+    public string? OutputDirectory { get; set; }
+
+    /// <summary>見つからない元ファイル。</summary>
+    public IEnumerable<string> MissingSources(PathEnvironment environment)
     {
+        ArgumentNullException.ThrowIfNull(environment);
+        return Sources.Where(source => !environment.FileExists(source));
+    }
+
+    /// <summary>
+    /// ファイルから読む。通常のファイルだけを読み（フォルダ・デバイスは <see cref="ProjectFileFailure.NotAFile"/>）、
+    /// 32MB を超えれば <see cref="ProjectFileFailure.TooLarge"/>。リンクは指す先で判断する。
+    /// </summary>
+    public static ProjectFile Read(string path, PathEnvironment? environment = null)
+    {
+        ArgumentNullException.ThrowIfNull(path);
+        if (!ProjectPaths.IsAcceptable(path) || Directory.Exists(path))
+        {
+            throw new ProjectFileException(ProjectFileFailure.NotAFile);
+        }
+
+        var info = new FileInfo(path);
+        if (info.LinkTarget is not null && info.ResolveLinkTarget(returnFinalTarget: true) is FileInfo target)
+        {
+            info = target;
+        }
+
+        if (!info.Exists)
+        {
+            throw new FileNotFoundException(path);
+        }
+
+        if ((info.Attributes & (FileAttributes.Directory | FileAttributes.Device)) != 0)
+        {
+            throw new ProjectFileException(ProjectFileFailure.NotAFile);
+        }
+
+        if (info.Length > MaxFileSize)
+        {
+            throw new ProjectFileException(ProjectFileFailure.TooLarge);
+        }
+
+        return Decode(File.ReadAllBytes(info.FullName), Path.GetFullPath(path), environment ?? PathEnvironment.System);
+    }
+
+    /// <summary>JSON から読む（パスは解決しない）。読めなければ <see cref="ProjectFileException"/>。</summary>
+    public static ProjectFile Decode(ReadOnlyMemory<byte> data) => Decode(data, null, PathEnvironment.System, resolvePaths: false);
+
+    /// <summary>JSON から読み、元ファイルと保存先をプロジェクトの場所から解決する（§7.3）。</summary>
+    public static ProjectFile Decode(ReadOnlyMemory<byte> data, string? projectPath, PathEnvironment environment) =>
+        Decode(data, projectPath, environment, resolvePaths: true);
+
+    private static ProjectFile Decode(ReadOnlyMemory<byte> data, string? projectPath, PathEnvironment environment, bool resolvePaths)
+    {
+        // メモ帳などで保存し直したファイルは先頭に BOM が付くことがある（Mac 版の JSONSerialization は読める）
+        if (data.Span.StartsWith((ReadOnlySpan<byte>)[0xEF, 0xBB, 0xBF]))
+        {
+            data = data[3..];
+        }
+
         JsonDocument document;
         try
         {
@@ -122,8 +183,36 @@ public sealed class ProjectFile
                 }
             }
 
-            return Read(root);
+            ProjectFile file = Read(root);
+            if (resolvePaths)
+            {
+                ReadPaths(file, root, projectPath is null ? null : Path.GetDirectoryName(projectPath), environment);
+            }
+
+            return file;
         }
+    }
+
+    private static void ReadPaths(ProjectFile file, JsonElement root, string? projectDirectory, PathEnvironment environment)
+    {
+        if (root.TryGetProperty("sources", out JsonElement sources) && sources.ValueKind == JsonValueKind.Array)
+        {
+            foreach (JsonElement entry in sources.EnumerateArray())
+            {
+                string? resolved = entry.ValueKind switch
+                {
+                    JsonValueKind.String => ProjectPaths.ResolveSource(entry.GetString(), entry.GetString(), projectDirectory, environment),
+                    JsonValueKind.Object => ProjectPaths.ResolveSource(ReadString(entry, "path"), ReadString(entry, "relative"), projectDirectory, environment),
+                    _ => null,
+                };
+                if (resolved is not null)
+                {
+                    file.Sources.Add(resolved);
+                }
+            }
+        }
+
+        file.OutputDirectory = ProjectPaths.ExistingOutputDirectory(ReadString(Child(root, "export"), "output_dir"), environment);
     }
 
     private static ProjectFile Read(JsonElement root)
