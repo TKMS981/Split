@@ -3,10 +3,12 @@
     <Project Path="src/Split.App/Split.App.csproj" />
     <Project Path="src/Split.Core/Split.Core.csproj" />
     <Project Path="src/Split.Media/Split.Media.csproj" />
+    <Project Path="src/Split.Playback/Split.Playback.csproj" />
   </Folder>
   <Folder Name="/tests/">
     <Project Path="tests/Split.Core.Tests/Split.Core.Tests.csproj" />
     <Project Path="tests/Split.Media.Tests/Split.Media.Tests.csproj" />
+    <Project Path="tests/Split.Playback.Tests/Split.Playback.Tests.csproj" />
   </Folder>
   <Folder Name="/tools/">
     <Project Path="tools/Split.PreviewBench/Split.PreviewBench.csproj" />

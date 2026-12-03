@@ -1,0 +1,18 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <!-- プレビューのフレームサーバー（IMFSourceReader + D3D11）と、Media Foundation で開けない形式のプロキシへの切り替え -->
+  <PropertyGroup>
+    <TargetFramework>net10.0-windows</TargetFramework>
+    <RootNamespace>Split.Playback</RootNamespace>
+    <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
+    <!-- 従来の COM 相互運用（ComImport）を使うので AOT の検査は外す（アプリは AOT にしない） -->
+    <IsAotCompatible>false</IsAotCompatible>
+    <NoWarn>$(NoWarn);CA1401;SYSLIB1054;CA1060;CA2101;CA1707;CA1720;CA1711;CA2201</NoWarn>
+  </PropertyGroup>
+  <ItemGroup>
+    <ProjectReference Include="..\Split.Core\Split.Core.csproj" />
+    <ProjectReference Include="..\Split.Media\Split.Media.csproj" />
+  </ItemGroup>
+  <ItemGroup>
+    <InternalsVisibleTo Include="Split.Playback.Tests" />
+  </ItemGroup>
+</Project>
